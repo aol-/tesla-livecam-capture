@@ -9,6 +9,7 @@ import hmac
 import json
 import logging
 import signal
+import sys
 import threading
 import urllib.parse
 from http import HTTPStatus
@@ -673,6 +674,17 @@ def _render_web_ui_html() -> str:
         return urlPath + sep + "token=" + encodeURIComponent(token);
       }}
 
+      let tokenDebounceTimer = null;
+      function applyTokenRefresh() {{
+        refreshJobs();
+        if (activeMode && activeMode.type === "job" && activeMode.job) {{
+          loadJobIntoStudio(activeMode.job);
+          refreshEvents(true);
+        }} else {{
+          refreshEvents(true);
+        }}
+      }}
+
       tokenInput.addEventListener("input", () => {{
         try {{
           const val = getToken();
@@ -682,8 +694,12 @@ def _render_web_ui_html() -> str:
             window.sessionStorage.removeItem(TOKEN_KEY);
           }}
         }} catch (_err) {{}}
-        refreshJobs();
-        refreshEvents(true);
+        if (tokenDebounceTimer) window.clearTimeout(tokenDebounceTimer);
+        tokenDebounceTimer = window.setTimeout(applyTokenRefresh, 180);
+      }});
+      tokenInput.addEventListener("change", () => {{
+        if (tokenDebounceTimer) window.clearTimeout(tokenDebounceTimer);
+        applyTokenRefresh();
       }});
 
       presetButtons.forEach((btn) => {{
@@ -1001,13 +1017,35 @@ def _render_web_ui_html() -> str:
       }});
       masterScrubber.addEventListener("change", () => {{ isScrubbing = false; }});
 
-      setInBtn.addEventListener("click", () => {{
-        if (!masterVideo) return;
+      function setTrimInFromCurrent() {{
+        if (!masterVideo || trimPanel.hidden) return;
         trimInInput.value = (masterVideo.currentTime || 0).toFixed(2);
-      }});
-      setOutBtn.addEventListener("click", () => {{
-        if (!masterVideo) return;
+      }}
+      function setTrimOutFromCurrent() {{
+        if (!masterVideo || trimPanel.hidden) return;
         trimOutInput.value = Math.max(0.1, masterVideo.currentTime || 0).toFixed(2);
+      }}
+
+      setInBtn.addEventListener("click", setTrimInFromCurrent);
+      setOutBtn.addEventListener("click", setTrimOutFromCurrent);
+
+      document.addEventListener("keydown", (ev) => {{
+        if (ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+        const t = ev.target;
+        if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT" || t.isContentEditable)) {{
+          return;
+        }}
+        if (ev.key === "i" || ev.key === "I") {{
+          if (masterVideo && !trimPanel.hidden) {{
+            ev.preventDefault();
+            setTrimInFromCurrent();
+          }}
+        }} else if (ev.key === "o" || ev.key === "O") {{
+          if (masterVideo && !trimPanel.hidden) {{
+            ev.preventDefault();
+            setTrimOutFromCurrent();
+          }}
+        }}
       }});
 
       trimExportBtn.addEventListener("click", async () => {{
@@ -1018,27 +1056,32 @@ def _render_web_ui_html() -> str:
           setTrimStatus("Out point must be greater than In point (>= 0s).", "err");
           return;
         }}
+
+        let url = "";
+        const payload = {{ start_seconds: startSec, end_seconds: endSec }};
         const noteVal = (trimNoteInput.value || "").trim();
+        if (noteVal) payload.note = noteVal;
+
+        if (activeMode.type === "event") {{
+          url = "/events/" + encodeURIComponent(activeMode.event.event_id) + "/trim";
+          const allCbs = Array.from(trimCamChecks.querySelectorAll("input[type=checkbox]"));
+          const checkedCams = allCbs.filter((cb) => cb.checked).map((cb) => cb.value);
+          if (allCbs.length > 0 && checkedCams.length === 0) {{
+            setTrimStatus("Select at least one camera angle to trim.", "err");
+            return;
+          }}
+          if (checkedCams.length > 0) {{
+            payload.cameras = checkedCams;
+          }}
+        }} else {{
+          url = "/jobs/" + encodeURIComponent(activeMode.job.id) + "/trim";
+        }}
+
         trimExportBtn.disabled = true;
         trimResultFcpxml.hidden = true;
         setTrimStatus("Losslessly slicing GOPs (+faststart, preserving 0x424242 SEI)...", "");
 
         try {{
-          let url = "";
-          const payload = {{ start_seconds: startSec, end_seconds: endSec }};
-          if (noteVal) payload.note = noteVal;
-
-          if (activeMode.type === "event") {{
-            url = "/events/" + encodeURIComponent(activeMode.event.event_id) + "/trim";
-            const checkedCams = Array.from(trimCamChecks.querySelectorAll("input[type=checkbox]:checked"))
-              .map((cb) => cb.value);
-            if (checkedCams.length > 0) {{
-              payload.cameras = checkedCams;
-            }}
-          }} else {{
-            url = "/jobs/" + encodeURIComponent(activeMode.job.id) + "/trim";
-          }}
-
           const resp = await fetch(url, {{
             method: "POST",
             headers: buildAuthHeaders(),
@@ -1050,13 +1093,14 @@ def _render_web_ui_html() -> str:
           }} else {{
             const rangeTxt = "[" + Number(data.actual_start_seconds || startSec).toFixed(2) + "s .. " +
                              Number(data.actual_end_seconds || endSec).toFixed(2) + "s]";
-            setTrimStatus("Exported lossless trim " + rangeTxt + " -> " + (data.event_id || (data.job && data.job.filename) || "ok"), "ok");
+            const exportedMsg = "Exported lossless trim " + rangeTxt + " -> " + (data.event_id || (data.job && data.job.filename) || "ok");
             const fcpxmlHref = data.event_fcpxml_url || data.fcpxml_url;
+            await Promise.all([refreshEvents(false, data.event_id || null), refreshJobs(), refreshHealth()]);
+            setTrimStatus(exportedMsg, "ok");
             if (fcpxmlHref) {{
               trimResultFcpxml.href = withTokenQuery(fcpxmlHref);
               trimResultFcpxml.hidden = false;
             }}
-            await Promise.all([refreshEvents(false, data.event_id || null), refreshJobs(), refreshHealth()]);
           }}
         }} catch (err) {{
           setTrimStatus("Trim error: " + String(err), "err");
@@ -1443,7 +1487,10 @@ class _LivecamRequestHandler(BaseHTTPRequestHandler):
                 self.send_header(k, v)
         self.end_headers()
         if not head_only and body:
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                logger.debug("Client disconnected while sending HTTP response")
 
     def _send_json(
         self,
@@ -2552,6 +2599,13 @@ class LivecamHTTPServer(ThreadingHTTPServer):
     def _join_retry_thread(self) -> None:
         if self._retry_thread is not None and self._retry_thread.is_alive():
             self._retry_thread.join(timeout=5.0)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, TimeoutError)):
+            logger.debug("HTTP client %s disconnected cleanly: %s", client_address, exc)
+            return
+        super().handle_error(request, client_address)
 
     def shutdown(self) -> None:
         self._stop_event.set()

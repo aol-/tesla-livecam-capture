@@ -1070,6 +1070,454 @@ class TestClip30PushIngestAnd6CamWebStudio(unittest.TestCase):
             js_proc = subprocess.run([deno_bin, "run", str(js_file)], capture_output=True, text=True, check=False)
             self.assertEqual(js_proc.returncode, 0, js_proc.stderr)
 
+    def test_concurrent_6thread_put_ingest_duplicate_dedupe_and_fcpxml_contention(self) -> None:
+        import concurrent.futures
+        from tesla_livecam.ingest import refresh_event_multicam_fcpxml
+
+        cfg = self._make_server_config(auth_token="race-secret")
+        cfg.capture.ffprobe_bin = "/nonexistent/ffprobe"
+        cams = ("front", "back", "left_repeater", "right_repeater", "left_pillar", "right_pillar")
+        clip_payloads: dict[str, tuple[str, bytes, str]] = {}
+        for cam in cams:
+            raw_p = _create_synthetic_tesla_raw_mp4(
+                self.tmp_dir / f"raw_{cam}.mp4",
+                width=320 if cam == "front" else 160,
+                height=240 if cam == "front" else 120,
+                duration_sec=2,
+                fps=10,
+            )
+            fast_p = self.tmp_dir / f"2026-12-16_22-00-00-{cam}.mp4"
+            relocate_moov_to_faststart(raw_p, fast_p)
+            data = fast_p.read_bytes()
+            clip_payloads[cam] = (fast_p.name, data, hashlib.sha256(data).hexdigest())
+
+        pipeline = LivecamPipeline(cfg)
+        server = LivecamHTTPServer(cfg, pipeline=pipeline)
+        port = server.server_address[1]
+        base_url = f"http://127.0.0.1:{port}"
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            # 1) All 6 cameras uploaded simultaneously across 6 threads -> 0 500s, complete 6-cam FCPXML!
+            barrier_6cam = threading.Barrier(6)
+
+            def _put_cam(cam: str) -> tuple[int, dict]:
+                fname, data, sha = clip_payloads[cam]
+                barrier_6cam.wait()
+                return _http_json(
+                    f"{base_url}/ingest/parallel_6cam/{fname}",
+                    method="PUT",
+                    body=data,
+                    headers={
+                        "Authorization": "Bearer race-secret",
+                        "Content-Type": "video/mp4",
+                        "X-SHA256": sha,
+                    },
+                )
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                cam_results = list(pool.map(_put_cam, cams))
+            for st_code, body in cam_results:
+                self.assertEqual(st_code, 201, body)
+            self.assertEqual(len(pipeline.queue.list_event_jobs("parallel_6cam")), 6)
+            rec_xml = (cfg.general.recordings_dir / "parallel_6cam" / "parallel_6cam.fcpxml").read_text(encoding="utf-8")
+            dst_xml = (cfg.storage.local_dir.dest_dir / "parallel_6cam" / "parallel_6cam.fcpxml").read_text(encoding="utf-8")
+            self.assertEqual(rec_xml.count("camera:"), 6)
+            self.assertEqual(dst_xml.count("camera:"), 6)
+
+            # 2) 6 threads concurrently uploading the EXACT SAME duplicate clip -> strictly 1 DB job, 0 errors!
+            barrier_dup = threading.Barrier(6)
+            dup_fname, dup_data, dup_sha = clip_payloads["front"]
+
+            def _put_dup(_idx: int) -> tuple[int, dict]:
+                barrier_dup.wait()
+                return _http_json(
+                    f"{base_url}/ingest/parallel_dup/{dup_fname}",
+                    method="PUT",
+                    body=dup_data,
+                    headers={
+                        "Authorization": "Bearer race-secret",
+                        "Content-Type": "video/mp4",
+                        "X-SHA256": dup_sha,
+                    },
+                )
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                dup_results = list(pool.map(_put_dup, range(6)))
+            statuses = [s for s, _ in dup_results]
+            self.assertEqual(statuses.count(201), 1)
+            self.assertEqual(statuses.count(200), 5)
+            self.assertEqual(len(pipeline.queue.list_event_jobs("parallel_dup")), 1)
+
+            # 3) 6 threads x 15 concurrent refresh_event_multicam_fcpxml calls -> 0 FileNotFoundError!
+            def _hammer_fcpxml(_idx: int) -> None:
+                for _ in range(15):
+                    refresh_event_multicam_fcpxml(pipeline, "parallel_6cam")
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                list(pool.map(_hammer_fcpxml, range(6)))
+        finally:
+            server.shutdown()
+            server.close()
+            pipeline.close()
+            srv_thread.join(timeout=5)
+
+    def test_live_usb_partial_flush_guards_empty_teslacam_fallback_and_midnight_seam(self) -> None:
+        teslacam = self.tmp_dir / "tesla_usb" / "TeslaCam"
+        (teslacam / "SavedClips").mkdir(parents=True)
+        (teslacam / "SentryClips").mkdir(parents=True)
+        _create_synthetic_tesla_raw_mp4(
+            teslacam / "RecentClips" / "2026-12-16" / "2026-12-16_23-59-56-front.mp4",
+            duration_sec=4,
+        )
+        _create_synthetic_tesla_raw_mp4(
+            teslacam / "RecentClips" / "2026-12-17" / "2026-12-17_00-00-00-front.mp4",
+            duration_sec=4,
+        )
+
+        # --watch mode with empty SavedClips/SentryClips does NOT extract every RecentClips segment
+        watch_res = watch_clip30_loop(
+            self.tmp_dir / "tesla_usb",
+            out_dir=self.tmp_dir / "watch_out",
+            state_dir=self.tmp_dir / "watch_state",
+            max_iterations=1,
+        )
+        self.assertEqual(watch_res.extracted, 0)
+
+        # --once mode with empty SavedClips/SentryClips falls back to RecentClips and stitches across midnight!
+        once_res = run_clip30_pass(
+            self.tmp_dir / "tesla_usb",
+            out_dir=self.tmp_dir / "once_out",
+            state_dir=self.tmp_dir / "once_state",
+            duration_seconds=6.0,
+        )
+        self.assertEqual(once_res.extracted, 1)
+        self.assertEqual(
+            once_res.bundles[0].clips[0].source_segments,
+            ["2026-12-16_23-59-56-front.mp4", "2026-12-17_00-00-00-front.mp4"],
+        )
+
+        # Also test half-copied SavedClips BEFORE event.json is written (folder ts 16:04:50 vs segment 15:54:05)
+        no_json_ev = self.tmp_dir / "no_json_usb" / "TeslaCam" / "SavedClips" / "2026-12-16_16-04-50"
+        _create_synthetic_tesla_raw_mp4(no_json_ev / "2026-12-16_15-54-01-front.mp4", duration_sec=4)
+        r_no_json = run_clip30_pass(
+            self.tmp_dir / "no_json_usb",
+            out_dir=self.tmp_dir / "no_json_out",
+            state_dir=self.tmp_dir / "no_json_state",
+            settle_ms=40,
+        )
+        self.assertEqual(r_no_json.extracted, 0)
+        self.assertEqual(r_no_json.skipped_unready, 1)
+
+        # Half-copied SavedClips folder: event.json trigger (16:04:32) is ahead of 15-54-01 -> deferred!
+        live_ev = teslacam / "SavedClips" / "2026-12-16_16-04-50"
+        for cam in ("front", "back", "left_repeater", "right_repeater", "left_pillar", "right_pillar"):
+            _create_synthetic_tesla_raw_mp4(live_ev / f"2026-12-16_15-54-01-{cam}.mp4", duration_sec=4)
+        (live_ev / "event.json").write_text('{"timestamp": "2026-12-16T16:04:32"}', encoding="utf-8")
+
+        live_out = self.tmp_dir / "live_out"
+        live_state = self.tmp_dir / "live_state"
+        r_missing_seg = run_clip30_pass(
+            self.tmp_dir / "tesla_usb", out_dir=live_out, state_dir=live_state, settle_ms=40
+        )
+        self.assertEqual(r_missing_seg.extracted, 0)
+        self.assertEqual(r_missing_seg.skipped_unready, 1)
+
+        # Now only back.mp4 of trigger segment 16-04-05 arrives (missing front + 4 cameras) -> still deferred!
+        _create_synthetic_tesla_raw_mp4(live_ev / "2026-12-16_16-04-05-back.mp4", duration_sec=35, fps=2)
+        r_partial_cams = run_clip30_pass(
+            self.tmp_dir / "tesla_usb", out_dir=live_out, state_dir=live_state, settle_ms=40
+        )
+        self.assertEqual(r_partial_cams.extracted, 0)
+        self.assertEqual(r_partial_cams.skipped_unready, 1)
+
+        # Remaining 5 cameras of 16-04-05 finish flushing -> extracts all 6 cameras anchored on event_timestamp!
+        for cam in ("front", "left_repeater", "right_repeater", "left_pillar", "right_pillar"):
+            _create_synthetic_tesla_raw_mp4(live_ev / f"2026-12-16_16-04-05-{cam}.mp4", duration_sec=35, fps=2)
+        r_complete = run_clip30_pass(
+            self.tmp_dir / "tesla_usb",
+            out_dir=live_out,
+            state_dir=live_state,
+            duration_seconds=10.0,
+            post_pad_seconds=2.0,
+            settle_ms=40,
+        )
+        self.assertEqual(r_complete.extracted, 1)
+        self.assertEqual(r_complete.bundles[0].anchor_mode, "event_timestamp")
+        self.assertEqual(r_complete.bundles[0].camera_count, 6)
+        self.assertEqual(r_complete.bundles[0].clips[0].camera, "front")
+
+    def test_event_mp4_preview_exclusion_cli_ingest_path_order_and_sbc_scripts(self) -> None:
+        env = self._base_env()
+        cfg = self._make_server_config(auth_token="script-secret")
+
+        # 1) Raw Sentry folder with low-res event.mp4 via CLI `ingest --path <dir>`:
+        #    must ignore event.mp4 (keeping 6 cameras) and ingest event.json FIRST so FCPXML gets city/street!
+        raw_sentry = self.tmp_dir / "raw_sentry" / "2026-12-16_16-04-50"
+        for cam in ("front", "back", "left_repeater", "right_repeater", "left_pillar", "right_pillar"):
+            _create_synthetic_tesla_raw_mp4(raw_sentry / f"2026-12-16_16-04-05-{cam}.mp4", duration_sec=2)
+        _create_synthetic_tesla_raw_mp4(raw_sentry / "event.mp4", width=640, height=415, duration_sec=1)
+        (raw_sentry / "event.json").write_text('{"city": "Bayville", "street": "Ludlam Ave"}', encoding="utf-8")
+
+        rc_ing, out_ing, err_ing = _run_cli(
+            ["--json", "ingest", "--path", str(raw_sentry)],
+            env,
+        )
+        self.assertEqual(rc_ing, 0, err_ing)
+        ing_payload = json.loads(out_ing)
+        self.assertEqual(ing_payload["ingested"], 7)  # event.json + 6 cameras (NOT event.mp4!)
+        self.assertEqual(ing_payload["items"][0]["filename"], "event.json")
+        self.assertTrue(ing_payload["items"][1]["filename"].endswith("-front.mp4"))
+        fcpxml_txt = (
+            Path(env["TESLA_LIVECAM_RECORDINGS_DIR"]) / "2026-12-16_16-04-50" / "2026-12-16_16-04-50.fcpxml"
+        ).read_text(encoding="utf-8")
+        self.assertIn("Ludlam Ave", fcpxml_txt)
+        self.assertEqual(fcpxml_txt.count("camera:"), 6)
+
+        # 2) CLI `clip30 --push-command` flag
+        push_marker = self.tmp_dir / "cli_push_cmd.txt"
+        rc_pc, _, err_pc = _run_cli(
+            [
+                "--json",
+                "clip30",
+                "--once",
+                "--usb-root",
+                str(raw_sentry),
+                "--out-dir",
+                str(self.tmp_dir / "pc_out"),
+                "--duration",
+                "2",
+                "--push-command",
+                f"python3 -c \"import pathlib, sys; pathlib.Path(sys.argv[1]).write_text(sys.argv[2])\" {push_marker} {{event_id}}",
+            ],
+            env,
+        )
+        self.assertEqual(rc_pc, 0, err_pc)
+        self.assertEqual(push_marker.read_text(encoding="utf-8"), "2026-12-16_16-04-50")
+
+        # 3) Execute contrib/sbc/glovebox-post-snapshot.sh & pixel-home-wifi-upload.sh end-to-end
+        staging_dir = self.tmp_dir / "pixel_staging"
+        env_sbc = {**os.environ, **env}
+        env_sbc["TESLA_LIVECAM_SRC"] = str(REPO_ROOT / "src")
+        env_sbc["TESLA_LIVECAM_CLIP30_OUT_DIR"] = str(staging_dir)
+        env_sbc["TESLA_LIVECAM_STATE_DIR"] = str(self.tmp_dir / "sbc_hook_state")
+        env_sbc["CLIP30_DURATION"] = "2"
+        env_sbc["CLIP30_SETTLE_MS"] = "20"
+        hook_proc = subprocess.run(
+            ["bash", str(REPO_ROOT / "contrib" / "sbc" / "glovebox-post-snapshot.sh"), str(raw_sentry)],
+            env=env_sbc,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(hook_proc.returncode, 0, hook_proc.stderr)
+        (staging_dir / "2026-12-16_16-04-50" / "thumb.png").write_bytes(b"\x89PNG\r\n\x1a\nthumb")
+
+        # Second bundle with an in-flight .syncthing.*.tmp file that MUST NOT be deleted by REMOVE_AFTER_UPLOAD=1!
+        partial_bundle = staging_dir / "2026-12-16_23-00-00"
+        _create_synthetic_tesla_raw_mp4(partial_bundle / "2026-12-16_23-00-00-front.mp4", duration_sec=2)
+        inflight_tmp = partial_bundle / ".syncthing.2026-12-16_23-00-00-back.mp4.tmp"
+        inflight_tmp.write_bytes(b"in-flight-syncthing-payload")
+
+        pipeline = LivecamPipeline(cfg)
+        server = LivecamHTTPServer(cfg, pipeline=pipeline)
+        port = server.server_address[1]
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            env_up = os.environ.copy()
+            env_up["TESLA_PHONE_STAGING_DIR"] = str(staging_dir)
+            env_up["TESLA_WORKSTATION_URL"] = f"http://127.0.0.1:{port}"
+            env_up["TESLA_LIVECAM_SERVER_TOKEN"] = "script-secret"
+            env_up["TESLA_REMOVE_AFTER_UPLOAD"] = "1"
+            up_proc = subprocess.run(
+                ["bash", str(REPO_ROOT / "contrib" / "sbc" / "pixel-home-wifi-upload.sh")],
+                env=env_up,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(up_proc.returncode, 0, up_proc.stderr)
+            self.assertFalse((staging_dir / "2026-12-16_16-04-50").exists())
+            self.assertTrue((cfg.general.recordings_dir / "2026-12-16_16-04-50" / "thumb.png").is_file())
+            self.assertTrue(inflight_tmp.is_file())
+            self.assertFalse((partial_bundle / "2026-12-16_23-00-00-front.mp4").exists())
+        finally:
+            server.shutdown()
+            server.close()
+            pipeline.close()
+            srv_thread.join(timeout=5)
+
+    def test_web_studio_headless_chrome_6cam_playback_shortcuts_and_trim(self) -> None:
+        import shutil
+        import time
+
+        chrome_bin = shutil.which("google-chrome-stable") or shutil.which("google-chrome")
+        deno_bin = shutil.which("deno")
+        if not chrome_bin or not deno_bin:
+            return
+
+        cfg = self._make_server_config(auth_token="browser-secret")
+        inbox_ev = cfg.general.inbox_dir / "2026-12-16_23-30-00"
+        for cam in ("front", "back", "left_repeater", "right_repeater", "left_pillar", "right_pillar"):
+            _create_synthetic_tesla_raw_mp4(
+                inbox_ev / f"2026-12-16_23-29-30-{cam}.mp4",
+                width=320 if cam == "front" else 160,
+                height=240 if cam == "front" else 120,
+                duration_sec=4,
+                fps=10,
+            )
+        (inbox_ev / "event.json").write_text('{"city": "Palo Alto", "street": "Deer Creek Rd"}', encoding="utf-8")
+
+        pipeline = LivecamPipeline(cfg)
+        from tesla_livecam.ingest import scan_inbox
+
+        scan_inbox(pipeline, no_upload=True)
+        server = LivecamHTTPServer(cfg, pipeline=pipeline)
+        port = server.server_address[1]
+        srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        srv_thread.start()
+
+        chrome_dir = self.tmp_dir / "chrome_cdp"
+        chrome = subprocess.Popen(
+            [
+                chrome_bin,
+                "--headless=new",
+                "--no-sandbox",
+                "--disable-gpu",
+                "--autoplay-policy=no-user-gesture-required",
+                f"--user-data-dir={chrome_dir}",
+                "--remote-debugging-port=0",
+                f"http://127.0.0.1:{port}/",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            dt_port_file = chrome_dir / "DevToolsActivePort"
+            deadline = time.monotonic() + 10.0
+            while not dt_port_file.is_file() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(dt_port_file.is_file(), "Headless Chrome did not write DevToolsActivePort")
+            cdp_port = int(dt_port_file.read_text(encoding="utf-8").splitlines()[0].strip())
+
+            cdp_js = self.tmp_dir / "cdp_studio_test.js"
+            cdp_js.write_text(
+                f"""
+const targets = await (await fetch("http://127.0.0.1:{cdp_port}/json/list")).json();
+const page = targets.find(t => t.type === "page" && t.url.includes("127.0.0.1:{port}"));
+if (!page) throw new Error("Missing page target");
+const ws = new WebSocket(page.webSocketDebuggerUrl);
+await new Promise((res, rej) => {{ ws.onopen = res; ws.onerror = rej; }});
+let nextId = 1;
+const pending = new Map();
+const exceptions = [];
+ws.onmessage = (ev) => {{
+  const msg = JSON.parse(ev.data);
+  if (msg.method === "Runtime.exceptionThrown") exceptions.push(msg.params);
+  if (msg.id && pending.has(msg.id)) {{
+    const p = pending.get(msg.id);
+    pending.delete(msg.id);
+    p(msg);
+  }}
+}};
+function send(method, params = {{}}) {{
+  const id = nextId++;
+  ws.send(JSON.stringify({{ id, method, params }}));
+  return new Promise((res) => pending.set(id, res));
+}}
+async function evalJs(expression) {{
+  const r = await send("Runtime.evaluate", {{ expression, awaitPromise: true, returnByValue: true }});
+  if (r.result?.exceptionDetails) throw new Error(JSON.stringify(r.result.exceptionDetails));
+  return r.result?.result?.value;
+}}
+await send("Runtime.enable");
+await new Promise(r => setTimeout(r, 350));
+
+await evalJs(`(() => {{
+  const inp = document.getElementById("token-input");
+  inp.value = "browser-secret";
+  inp.dispatchEvent(new Event("change", {{ bubbles: true }}));
+}})()`);
+
+let vids = [];
+for (let i = 0; i < 40; i++) {{
+  vids = await evalJs(`Array.from(document.querySelectorAll("#multicam-grid video")).map(v => ({{
+    readyState: v.readyState, width: v.videoWidth, error: v.error ? v.error.code : null
+  }}))`);
+  if (vids.length === 6 && vids.every(v => v.readyState >= 1 && v.width > 0)) break;
+  await new Promise(r => setTimeout(r, 120));
+}}
+await evalJs(`document.getElementById("step-fwd-gop-btn").click()`);
+await new Promise(r => setTimeout(r, 200));
+await evalJs(`document.dispatchEvent(new KeyboardEvent("keydown", {{ key: "i", bubbles: true }}))`);
+for (let k = 0; k < 3; k++) await evalJs(`document.getElementById("step-fwd-gop-btn").click()`);
+await new Promise(r => setTimeout(r, 200));
+await evalJs(`document.dispatchEvent(new KeyboardEvent("keydown", {{ key: "o", bubbles: true }}))`);
+const inOut = await evalJs(`({{ inVal: document.getElementById("trim-in-input").value, outVal: document.getElementById("trim-out-input").value }})`);
+
+await evalJs(`(() => {{
+  document.querySelectorAll("#trim-cam-checks input[type=checkbox]").forEach(cb => {{ cb.checked = false; }});
+  document.getElementById("trim-export-btn").click();
+}})()`);
+const emptyErr = await evalJs(`document.getElementById("trim-status").textContent`);
+
+await evalJs(`(() => {{
+  document.querySelectorAll("#trim-cam-checks input[type=checkbox]").forEach(cb => {{
+    cb.checked = (cb.value === "front" || cb.value === "back");
+  }});
+  document.getElementById("trim-export-btn").click();
+}})()`);
+
+let exported = null;
+for (let i = 0; i < 40; i++) {{
+  exported = await evalJs(`({{
+    trimStatus: document.getElementById("trim-status").textContent,
+    fcpxmlHidden: document.getElementById("trim-result-fcpxml").hidden,
+    eventCount: document.getElementById("event-select").options.length,
+    videoCount: document.querySelectorAll("#multicam-grid video").length,
+  }})`);
+  if (exported.eventCount === 2 && !exported.fcpxmlHidden) break;
+  await new Promise(r => setTimeout(r, 120));
+}}
+console.log(JSON.stringify({{ vids, inOut, emptyErr, exported, exceptions }}));
+ws.close();
+""",
+                encoding="utf-8",
+            )
+            res_proc = subprocess.run(
+                [deno_bin, "run", "--allow-net", str(cdp_js)],
+                capture_output=True,
+                text=True,
+                timeout=25,
+                check=False,
+            )
+            self.assertEqual(res_proc.returncode, 0, res_proc.stderr)
+            out = json.loads(res_proc.stdout.strip().splitlines()[-1])
+            self.assertEqual(len(out["vids"]), 6)
+            self.assertEqual(out["inOut"], {"inVal": "0.75", "outVal": "3.00"})
+            self.assertIn("Select at least one camera", out["emptyErr"])
+            self.assertEqual(out["exported"]["eventCount"], 2)
+            self.assertEqual(out["exported"]["videoCount"], 2)
+            self.assertFalse(out["exported"]["fcpxmlHidden"])
+            self.assertIn("Exported lossless trim", out["exported"]["trimStatus"])
+            self.assertEqual(out["exceptions"], [])
+        finally:
+            chrome.terminate()
+            try:
+                chrome.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                chrome.kill()
+            if chrome.stdout:
+                chrome.stdout.close()
+            if chrome.stderr:
+                chrome.stderr.close()
+            server.shutdown()
+            server.close()
+            pipeline.close()
+            srv_thread.join(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ import dataclasses
 import json
 import logging
 import os
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
@@ -31,7 +32,7 @@ from tesla_livecam.errors import (
     TeslaLivecamError,
     UploadError,
 )
-from tesla_livecam.ingest import ingest_local_file, scan_inbox
+from tesla_livecam.ingest import ingest_local_file, list_event_dir_ingest_files, scan_inbox
 from tesla_livecam.models import (
     CAMERA_ANGLE_PRESETS,
     TESLA_USB_CAMERAS,
@@ -194,6 +195,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Preferred network interface (e.g. wlan0) when reading /proc/net/route",
     )
+    p_clip30.add_argument(
+        "--push-command",
+        default=None,
+        help="Custom push command template (supports {event_dir}, {event_id}, {file_path}, {filename}, {camera}, {sha256}, {gateway_ip})",
+    )
     mode_grp = p_clip30.add_mutually_exclusive_group()
     mode_grp.add_argument(
         "--once",
@@ -293,6 +299,18 @@ def _parse_cameras_csv(raw_csv: str | None) -> set[str] | None:
     return cams
 
 
+def _parse_push_command(raw_cmd: str | None) -> list[str] | None:
+    if raw_cmd is None:
+        return None
+    try:
+        tokens = shlex.split(raw_cmd)
+    except ValueError as exc:
+        raise ConfigError(f"Invalid --push-command quoting: {exc}") from exc
+    if not tokens:
+        raise ConfigError("--push-command must not be empty")
+    return tokens
+
+
 def _validate_cli_args(args: argparse.Namespace) -> None:
     cmd = args.command
     if cmd == "capture":
@@ -316,6 +334,7 @@ def _validate_cli_args(args: argparse.Namespace) -> None:
         if args.poll_interval is not None and args.poll_interval <= 0:
             raise ConfigError(f"--poll-interval must be > 0, got {args.poll_interval}")
         _parse_cameras_csv(args.cameras)
+        _parse_push_command(args.push_command)
     elif cmd == "ingest":
         if args.event_id is not None:
             validate_event_id(args.event_id)
@@ -478,6 +497,7 @@ def _handle_clip30(args: argparse.Namespace) -> int:
         args.poll_interval if args.poll_interval is not None else c30.poll_interval_seconds
     )
     cameras_filter = _parse_cameras_csv(args.cameras)
+    push_cmd_override = _parse_push_command(args.push_command)
 
     common_kwargs: dict[str, Any] = {
         "duration_seconds": duration,
@@ -492,7 +512,9 @@ def _handle_clip30(args: argparse.Namespace) -> int:
         "push_token": push_token,
         "gateway_port": gateway_port,
         "gateway_iface": gateway_iface,
-        "push_command_argv": c30.push_command_argv,
+        "push_command_argv": (
+            push_cmd_override if push_cmd_override is not None else c30.push_command_argv
+        ),
         "push_timeout_seconds": c30.push_timeout_seconds,
     }
 
@@ -549,13 +571,7 @@ def _handle_ingest(args: argparse.Namespace) -> int:
             outcomes = []
             if target.is_dir():
                 ev_id = validate_event_id(args.event_id or target.name)
-                files = sorted(
-                    f
-                    for f in target.iterdir()
-                    if f.is_file()
-                    and not f.name.startswith(".")
-                    and (f.name.lower() in ("event.json", "thumb.png") or f.name.lower().endswith(".mp4"))
-                )
+                files = list_event_dir_ingest_files(target)
                 for f in files:
                     outcomes.append(
                         ingest_local_file(

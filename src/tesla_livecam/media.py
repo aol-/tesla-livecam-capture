@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import uuid
 from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
@@ -314,7 +315,9 @@ def normalize_to_faststart(
 
     ffmpeg = resolve_binary(ffmpeg_bin, "Install ffmpeg.")
     dst.parent.mkdir(parents=True, exist_ok=True)
-    remux_part = dst.with_name(f"{dst.name}.remux.part.mp4")
+    remux_part = dst.with_name(
+        f".{dst.name}.remux.{os.getpid()}.{uuid.uuid4().hex[:8]}.part.mp4"
+    )
 
     vf = video_filter.strip()
     cmd = [ffmpeg, "-y", "-v", "error", "-i", str(src), "-map", "0:v:0"]
@@ -597,7 +600,9 @@ def write_fcpxml(fcpxml_path: Path, content: str) -> None:
     """Atomically write an FCPXML sidecar using temp file + fsync + os.replace."""
     target = Path(fcpxml_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_name(f"{target.name}.tmp")
+    tmp_path = target.with_name(
+        f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    )
     try:
         with tmp_path.open("w", encoding="utf-8") as fh:
             fh.write(content)
@@ -612,7 +617,9 @@ def write_sidecar(sidecar_path: Path, payload: dict[str, Any]) -> None:
     """Atomically write a JSON sidecar using temp file + fsync + os.replace."""
     target = Path(sidecar_path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_name(f"{target.name}.tmp")
+    tmp_path = target.with_name(
+        f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    )
     encoded = json.dumps(payload, indent=2) + "\n"
     try:
         with tmp_path.open("w", encoding="utf-8") as fh:

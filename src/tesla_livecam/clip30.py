@@ -19,6 +19,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -235,6 +236,7 @@ def discover_usb_sources(
     *,
     source_mode: SourceMode = "auto",
     include_recent: bool = False,
+    fallback_recent_when_empty: bool = True,
 ) -> list[UsbCandidateSource]:
     """Discover TeslaCam `SavedClips`, `SentryClips`, `RecentClips`, or direct event folders."""
     root = Path(usb_root).expanduser()
@@ -297,8 +299,10 @@ def discover_usb_sources(
             or include_recent
             or (
                 source_mode == "auto"
-                and not saved_dir.is_dir()
-                and not sentry_dir.is_dir()
+                and (
+                    (not saved_dir.is_dir() and not sentry_dir.is_dir())
+                    or (fallback_recent_when_empty and not candidates)
+                )
                 and recent_dir.is_dir()
             )
         )
@@ -384,29 +388,35 @@ def _parse_event_trigger_dt(
         return None, meta
 
     cleaned = raw_ts.strip()
+    parsed_dt: datetime | None = None
     for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d_%H-%M:%S", "%Y-%m-%d_%H-%M-%S", "%Y-%m-%d %H:%M:%S"):
         try:
-            dt = datetime.strptime(cleaned[:19], fmt)
-            if (earliest_start - timedelta(minutes=5)) <= dt <= (latest_end + timedelta(minutes=5)):
-                return dt, meta
+            parsed_dt = datetime.strptime(cleaned[:19], fmt)
+            break
         except ValueError:
             continue
 
-    try:
-        iso_str = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
-        parsed = datetime.fromisoformat(iso_str)
-        naive_wall = parsed.replace(tzinfo=None)
-        if (earliest_start - timedelta(minutes=5)) <= naive_wall <= (latest_end + timedelta(minutes=5)):
-            return naive_wall, meta
-    except ValueError:
-        pass
+    if parsed_dt is None:
+        try:
+            iso_str = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+            parsed_dt = datetime.fromisoformat(iso_str).replace(tzinfo=None)
+        except ValueError:
+            parsed_dt = None
+
+    if parsed_dt is not None:
+        if parsed_dt > (latest_end + timedelta(seconds=5)):
+            raise _SourceNotFlushedError(
+                f"Event trigger timestamp {parsed_dt.isoformat()} is ahead of latest flushed segment {latest_end.isoformat()}"
+            )
+        if parsed_dt >= (earliest_start - timedelta(minutes=5)):
+            return parsed_dt, meta
 
     return None, meta
 
 
 def _write_atomic_bytes(dst: Path, content: bytes) -> str:
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(f".{dst.name}.part.{os.getpid()}.tmp")
+    tmp = dst.with_name(f".{dst.name}.part.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     digest = hashlib.sha256(content).hexdigest()
     try:
         with tmp.open("wb") as fh:
@@ -429,6 +439,48 @@ class _SourceNotFlushedError(Exception):
     """Raised when a live USB segment file is still being written/flushed by the vehicle."""
 
 
+def _wait_for_dir_listing_stable(directory: Path, settle_sec: float) -> float:
+    """Wait until `directory` entry names/sizes/mtimes settle across `settle_sec`; return latest mtime."""
+    if settle_sec <= 0 or not directory.is_dir():
+        try:
+            mtimes = [directory.stat().st_mtime]
+            mtimes.extend(e.stat().st_mtime for e in directory.iterdir())
+            return max(mtimes)
+        except OSError:
+            return 0.0
+
+    deadline = time.monotonic() + max(1.0, settle_sec * 4.0)
+    poll = max(0.02, min(settle_sec, 0.25))
+    prev_snap: tuple[tuple[str, int, int], ...] | None = None
+    stable_since: float | None = None
+
+    while True:
+        now = time.monotonic()
+        try:
+            snap = tuple(
+                sorted(
+                    (e.name, st.st_size, st.st_mtime_ns)
+                    for e in directory.iterdir()
+                    if not e.name.startswith(".")
+                    for st in (e.stat(),)
+                )
+            )
+        except OSError as exc:
+            raise _SourceNotFlushedError(f"Source directory unreadable while flushing: {directory}") from exc
+
+        if snap == prev_snap:
+            if stable_since is not None and (now - stable_since) >= settle_sec:
+                max_ns = max((item[2] for item in snap), default=0)
+                return max_ns / 1_000_000_000.0
+        else:
+            prev_snap = snap
+            stable_since = now
+
+        if now >= deadline:
+            raise _SourceNotFlushedError(f"Source directory still changing during USB flush: {directory}")
+        time.sleep(min(poll, max(0.01, deadline - now)))
+
+
 def extract_candidate_bundle(
     candidate: UsbCandidateSource,
     out_dir: Path,
@@ -444,11 +496,22 @@ def extract_candidate_bundle(
     if post_pad_seconds < 0:
         raise ConfigError(f"post_pad_seconds must be >= 0 (got {post_pad_seconds})")
 
+    settle_sec = max(0.0, settle_ms / 1000.0)
+    latest_mtime = _wait_for_dir_listing_stable(candidate.source_dir, settle_sec)
+    if settle_sec > 0 and candidate.source_dir.is_dir():
+        refreshed_segs = _collect_segments_in_dir(
+            candidate.source_dir,
+            allow_date_subdirs=(candidate.kind == "recent"),
+        )
+        if refreshed_segs:
+            candidate.segment_files = refreshed_segs
+        ev_cand = candidate.source_dir / "event.json"
+        if candidate.kind != "recent" and ev_cand.is_file():
+            candidate.event_json_path = ev_cand
+
     ordered_stamps = sorted(candidate.segment_files.keys())
     if not ordered_stamps:
         raise MP4FormatError(f"No timestamped camera segments found in {candidate.source_dir}")
-
-    settle_sec = max(0.0, settle_ms / 1000.0)
 
     # Check readiness on reference camera of each timestamp to determine exact segment durations.
     seg_timeline: list[tuple[str, datetime, datetime, ParsedMP4Segment]] = []
@@ -492,6 +555,28 @@ def extract_candidate_bundle(
         candidate.event_json_path, earliest_dt, latest_dt
     )
 
+    if (
+        settle_sec > 0
+        and trigger_dt is None
+        and (candidate.event_json_path is None or not candidate.event_json_path.is_file())
+        and candidate.kind in ("saved", "sentry", "event_dir")
+    ):
+        m_folder_ts = re.search(r"(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})$", candidate.source_dir.name)
+        if m_folder_ts:
+            try:
+                folder_dt = _parse_stamp(m_folder_ts.group(1))
+            except ValueError:
+                folder_dt = None
+            if (
+                folder_dt is not None
+                and latest_dt < (folder_dt - timedelta(seconds=15))
+                and latest_mtime > 0
+                and (time.time() - latest_mtime) < 30.0
+            ):
+                raise _SourceNotFlushedError(
+                    f"Event folder {candidate.source_dir.name} still flushing segments toward {folder_dt.isoformat()}"
+                )
+
     selected_chain = chains[-1]
     anchor_mode: Literal["event_timestamp", "tail_fallback"] = "tail_fallback"
     if trigger_dt is not None:
@@ -522,12 +607,27 @@ def extract_candidate_bundle(
     if not overlapping:
         overlapping = [selected_chain[-1]]
 
-    # Collect union of available cameras across the overlapping segments (ordered with `front` FIRST!)
+    # Collect intersection of available cameras across the overlapping segments (ordered with `front` FIRST!)
+    all_candidate_cameras = set(
+        _order_cameras(
+            set().union(*(set(m.keys()) for m in candidate.segment_files.values())),
+            cameras_filter,
+        )
+    )
     common_cameras_set = set(candidate.segment_files[overlapping[0][0]].keys())
     for stamp, _, _, _ in overlapping[1:]:
         common_cameras_set &= set(candidate.segment_files[stamp].keys())
+
+    if settle_sec > 0:
+        present_filtered = set(_order_cameras(common_cameras_set, cameras_filter))
+        missing_cams = all_candidate_cameras - present_filtered
+        if missing_cams and latest_mtime > 0 and (time.time() - latest_mtime) < 30.0:
+            raise _SourceNotFlushedError(
+                f"Overlapping segments in {candidate.source_dir.name} still missing camera file(s): {sorted(missing_cams)}"
+            )
+
     if not common_cameras_set:
-        # Fallback if a camera only exists in the last overlapping segment
+        # Fallback if a camera only exists in the last overlapping segment (archived offline folder)
         common_cameras_set = set(candidate.segment_files[overlapping[-1][0]].keys())
         overlapping = [overlapping[-1]]
 
@@ -921,6 +1021,7 @@ def run_clip30_pass(
     post_pad_seconds: float = 5.0,
     source_mode: SourceMode = "auto",
     include_recent: bool = False,
+    fallback_recent_when_empty: bool = True,
     latest_only: bool = False,
     force_reextract: bool = False,
     cameras_filter: set[str] | None = None,
@@ -948,6 +1049,7 @@ def run_clip30_pass(
             usb_root,
             source_mode=source_mode,
             include_recent=include_recent,
+            fallback_recent_when_empty=fallback_recent_when_empty,
         )
         if latest_only and len(candidates) > 1:
             candidates = [candidates[-1]]
@@ -1063,6 +1165,7 @@ def watch_clip30_loop(
     **pass_kwargs: Any,
 ) -> Clip30RunSummary:
     """Continuously poll `usb_root` for new Tesla USB clips and push ~30s bundles to Pixel 11 Pro."""
+    pass_kwargs.setdefault("fallback_recent_when_empty", False)
     interval = max(0.1, float(poll_interval_seconds))
     aggregate = Clip30RunSummary()
     iteration = 0

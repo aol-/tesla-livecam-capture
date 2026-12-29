@@ -24,4 +24,5 @@ exec env \
     --usb-root "${USB_ROOT}" \
     --out-dir "${OUT_DIR}" \
     --duration "${CLIP30_DURATION:-30}" \
-    --post-pad "${CLIP30_POST_PAD:-5}"
+    --post-pad "${CLIP30_POST_PAD:-5}" \
+    --settle-ms "${CLIP30_SETTLE_MS:-250}"

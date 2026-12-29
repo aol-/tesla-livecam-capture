@@ -63,7 +63,7 @@ Global options (accepted before or after the subcommand):
 
 Subcommands:
 - `tesla-livecam init [--force]` — Write default `config.toml` and create `recordings_dir`, `inbox_dir`, and `state_dir`.
-- `tesla-livecam clip30 [--usb-root <dir>] [--out-dir <dir>] [--duration 30] [--post-pad 5] [--source-mode auto|events|saved|sentry|recent] [--include-recent] [--latest-only] [--cameras front,back,...] [--push-url <tpl>] [--gateway-port <port>] [--once | --watch]` — Losslessly slice & stitch ~30s 6-camera `+faststart` bundles from Tesla USB media and optionally push to Pixel 11 Pro.
+- `tesla-livecam clip30 [--usb-root <dir>] [--out-dir <dir>] [--duration 30] [--post-pad 5] [--source-mode auto|events|saved|sentry|recent] [--include-recent] [--latest-only] [--cameras front,back,...] [--push-url <tpl>] [--gateway-port <port>] [--push-command <cmd>] [--once | --watch]` — Losslessly slice & stitch ~30s 6-camera `+faststart` bundles from Tesla USB media and optionally push to Pixel 11 Pro.
 - `tesla-livecam ingest [--inbox <dir>] [--path <dir_or_mp4>] [--event-id <id>] [--keep-inbox] [--no-upload]` — Ingest staged 6-camera bundles from watched inbox or an explicit path without double-remuxing `+faststart` clips.
 - `tesla-livecam capture [--adapter <name>] [--duration <sec>] [--camera <angle>] [--note <text>] [--no-upload]` — Capture Live-Cam view (`adb`, `stream`, `command`, `fixture`), validate, package, and upload. Camera presets: `all`, `front`, `back`, `left_repeater`, `right_repeater`, `left_pillar`, `right_pillar`, `rear`, `cabin`.
 - `tesla-livecam status [--status <filter>] [--limit <n>]` — Show queue counts and recent jobs.

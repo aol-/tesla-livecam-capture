@@ -12,6 +12,7 @@ import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Protocol
 
@@ -60,7 +61,7 @@ def _atomic_copy_verified(
 ) -> tuple[Path, int, str]:
     """Copy src_path to dest_dir/dest_filename atomically with fsync and SHA-256 verification."""
     dest_file = dest_dir / dest_filename
-    part_file = dest_dir / f"{dest_filename}.part.{os.getpid()}.tmp"
+    part_file = dest_dir / f"{dest_filename}.part.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     hasher = hashlib.sha256()
     written_bytes = 0
 
@@ -161,14 +162,10 @@ class LocalDirStorageBackend:
                 extra_src = src_path.parent / extra_name
                 if extra_src.is_file():
                     try:
-                        extra_size = extra_src.stat().st_size
-                        extra_sha = compute_sha256(extra_src)
                         _atomic_copy_verified(
                             src_path=extra_src,
                             dest_dir=target_dir,
                             dest_filename=extra_name,
-                            expected_size=extra_size,
-                            expected_sha256=extra_sha,
                         )
                     except Exception as exc:
                         logger.warning(

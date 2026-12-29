@@ -4,6 +4,7 @@ and lossless GOP-aligned In/Out trimmer for 6-camera Tesla bundles and Live-Cam 
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -150,21 +151,40 @@ def validate_expected_sha256(raw_sha256: str | None) -> str | None:
     return cleaned
 
 
-def _mirror_metadata_to_local_dir(config: AppConfig, event_id: str, src_path: Path) -> None:
+def _event_lock_path(pipeline: LivecamPipeline, event_id: str) -> Path:
+    digest = hashlib.sha256(event_id.encode("utf-8")).hexdigest()[:16]
+    return pipeline.state_dir / f"event_{digest}.lock"
+
+
+def _mirror_metadata_to_local_dir(
+    config: AppConfig,
+    event_id: str,
+    src_path: Path,
+    *,
+    upload_lock_path: Path | None = None,
+) -> None:
     if config.storage.backend != "local_dir":
         return
     dest_dir = Path(config.storage.local_dir.dest_dir).expanduser() / event_id
-    try:
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        tmp = dest_dir / f".{src_path.name}.part.{os.getpid()}.tmp"
-        data = src_path.read_bytes()
-        with tmp.open("wb") as fh:
-            fh.write(data)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, dest_dir / src_path.name)
-    except OSError as exc:
-        logger.warning("Best-effort mirror of %s to %s failed: %s", src_path.name, dest_dir, exc)
+    lock_ctx = (
+        flock_guard(upload_lock_path)
+        if upload_lock_path is not None
+        else contextlib.nullcontext()
+    )
+    with lock_ctx:
+        tmp = dest_dir / f".{src_path.name}.part.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            data = src_path.read_bytes()
+            with tmp.open("wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, dest_dir / src_path.name)
+        except OSError as exc:
+            logger.warning("Best-effort mirror of %s to %s failed: %s", src_path.name, dest_dir, exc)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def read_event_metadata(recordings_dir: Path, event_id: str) -> dict[str, Any]:
@@ -183,28 +203,41 @@ def refresh_event_multicam_fcpxml(
     pipeline: LivecamPipeline,
     event_id: str,
     note: str | None = None,
+    *,
+    _holds_event_lock: bool = False,
 ) -> Path | None:
     """Regenerate `<recordings_dir>/<event_id>/<event_id>.fcpxml` for all cameras in `event_id`."""
     if not pipeline.config.storage.generate_fcpxml:
         return None
-    jobs = _dedupe_latest_camera_jobs(pipeline.queue.list_event_jobs(event_id))
-    if not jobs:
-        return None
-    rec_root = Path(pipeline.config.general.recordings_dir).expanduser()
-    event_dir = rec_root / event_id
-    event_dir.mkdir(parents=True, exist_ok=True)
-    event_meta = read_event_metadata(rec_root, event_id)
-    fcpxml_content = build_multicam_fcpxml(
-        event_id=event_id,
-        jobs=jobs,
-        vehicle=pipeline.config.general.vehicle,
-        event_meta=event_meta,
-        note=note,
+    lock_ctx = (
+        contextlib.nullcontext()
+        if _holds_event_lock
+        else flock_guard(_event_lock_path(pipeline, event_id))
     )
-    out_fcpxml = event_dir / f"{event_id}.fcpxml"
-    write_fcpxml(out_fcpxml, fcpxml_content)
-    _mirror_metadata_to_local_dir(pipeline.config, event_id, out_fcpxml)
-    return out_fcpxml
+    with lock_ctx:
+        jobs = _dedupe_latest_camera_jobs(pipeline.queue.list_event_jobs(event_id))
+        if not jobs:
+            return None
+        rec_root = Path(pipeline.config.general.recordings_dir).expanduser()
+        event_dir = rec_root / event_id
+        event_dir.mkdir(parents=True, exist_ok=True)
+        event_meta = read_event_metadata(rec_root, event_id)
+        fcpxml_content = build_multicam_fcpxml(
+            event_id=event_id,
+            jobs=jobs,
+            vehicle=pipeline.config.general.vehicle,
+            event_meta=event_meta,
+            note=note,
+        )
+        out_fcpxml = event_dir / f"{event_id}.fcpxml"
+        write_fcpxml(out_fcpxml, fcpxml_content)
+        _mirror_metadata_to_local_dir(
+            pipeline.config,
+            event_id,
+            out_fcpxml,
+            upload_lock_path=pipeline.upload_lock_path,
+        )
+        return out_fcpxml
 
 
 def ingest_event_stream(
@@ -282,18 +315,26 @@ def ingest_event_stream(
                 if not isinstance(parsed_meta, dict):
                     raise IngestError("event.json must contain a JSON object")
 
-            dedup_meta = (
-                final_path.is_file()
-                and final_path.stat().st_size == written
-                and compute_sha256(final_path) == actual_sha256
-            )
-            if dedup_meta:
-                part_path.unlink(missing_ok=True)
-            else:
-                os.replace(part_path, final_path)
-            _mirror_metadata_to_local_dir(pipeline.config, clean_event_id, final_path)
-            if clean_filename == "event.json":
-                refresh_event_multicam_fcpxml(pipeline, clean_event_id)
+            with flock_guard(_event_lock_path(pipeline, clean_event_id)):
+                dedup_meta = (
+                    final_path.is_file()
+                    and final_path.stat().st_size == written
+                    and compute_sha256(final_path) == actual_sha256
+                )
+                if dedup_meta:
+                    part_path.unlink(missing_ok=True)
+                else:
+                    os.replace(part_path, final_path)
+                _mirror_metadata_to_local_dir(
+                    pipeline.config,
+                    clean_event_id,
+                    final_path,
+                    upload_lock_path=pipeline.upload_lock_path,
+                )
+                if clean_filename == "event.json":
+                    refresh_event_multicam_fcpxml(
+                        pipeline, clean_event_id, _holds_event_lock=True
+                    )
             return IngestItemOutcome(
                 kind="metadata",
                 event_id=clean_event_id,
@@ -306,63 +347,69 @@ def ingest_event_stream(
                 job=None,
             )
 
-        # Video (.mp4) ingest path: check deduplication before touching final_path
-        existing_job = pipeline.queue.find_ingested_job(
-            clean_event_id, clean_filename, actual_sha256
-        )
-        if existing_job is not None and Path(existing_job.local_path).is_file():
-            part_path.unlink(missing_ok=True)
-            return IngestItemOutcome(
-                kind="video",
-                event_id=clean_event_id,
-                filename=clean_filename,
-                local_path=existing_job.local_path,
-                size_bytes=existing_job.size_bytes,
-                sha256=existing_job.sha256,
-                deduplicated=True,
-                faststart_preserved=True,
-                job=existing_job,
+        with flock_guard(_event_lock_path(pipeline, clean_event_id)):
+            # Video (.mp4) ingest path: check deduplication under per-event lock before touching final_path
+            existing_job = pipeline.queue.find_ingested_job(
+                clean_event_id, clean_filename, actual_sha256
             )
-
-        # Validate & ensure `+faststart` WITHOUT double-remuxing already-`+faststart` MP4s!
-        faststart_preserved = False
-        if is_faststart_mp4(part_path):
-            if not is_mp4_ready(part_path):
-                # May be a multi-track faststart MP4; probe_media_or_stdlib below will verify it.
-                pass
-            os.replace(part_path, final_path)
-            faststart_preserved = True
-        else:
-            # Trailing-moov MP4: use lossless pure-Python faststart relocator for single-track video
-            # so udta city/street tags & 0x424242 SEI NALs remain 100% preserved!
-            try:
-                parsed_seg = parse_mp4_segment(part_path)
-            except MP4FormatError:
-                parsed_seg = None
-
-            if parsed_seg is not None and parsed_seg.num_tracks == 1:
-                relocate_moov_to_faststart(part_path, final_path)
+            if existing_job is not None and Path(existing_job.local_path).is_file():
                 part_path.unlink(missing_ok=True)
+                return IngestItemOutcome(
+                    kind="video",
+                    event_id=clean_event_id,
+                    filename=clean_filename,
+                    local_path=existing_job.local_path,
+                    size_bytes=existing_job.size_bytes,
+                    sha256=existing_job.sha256,
+                    deduplicated=True,
+                    faststart_preserved=True,
+                    job=existing_job,
+                )
+
+            # Validate & ensure `+faststart` WITHOUT double-remuxing already-`+faststart` MP4s!
+            faststart_preserved = False
+            if is_faststart_mp4(part_path):
+                if not is_mp4_ready(part_path):
+                    # May be a multi-track faststart MP4; probe_media_or_stdlib below will verify it.
+                    pass
+                os.replace(part_path, final_path)
                 faststart_preserved = True
             else:
-                normalize_to_faststart(
-                    part_path,
-                    final_path,
-                    ffmpeg_bin=pipeline.config.capture.ffmpeg_bin,
-                    keep_audio=pipeline.config.capture.keep_audio,
-                )
-                part_path.unlink(missing_ok=True)
+                # Trailing-moov MP4: use lossless pure-Python faststart relocator for single-track video
+                # so udta city/street tags & 0x424242 SEI NALs remain 100% preserved!
+                try:
+                    parsed_seg = parse_mp4_segment(part_path)
+                except MP4FormatError:
+                    parsed_seg = None
 
-        return _finalize_ingested_mp4(
-            pipeline=pipeline,
-            event_id=clean_event_id,
-            final_mp4=final_path,
-            source_detail=source_detail,
-            camera_hint=camera_hint,
-            note=note,
-            no_upload=no_upload,
-            faststart_preserved=faststart_preserved,
-        )
+                if parsed_seg is not None and parsed_seg.num_tracks == 1:
+                    relocate_moov_to_faststart(part_path, final_path)
+                    part_path.unlink(missing_ok=True)
+                    faststart_preserved = True
+                else:
+                    normalize_to_faststart(
+                        part_path,
+                        final_path,
+                        ffmpeg_bin=pipeline.config.capture.ffmpeg_bin,
+                        keep_audio=pipeline.config.capture.keep_audio,
+                    )
+                    part_path.unlink(missing_ok=True)
+
+            outcome = _finalize_ingested_mp4(
+                pipeline=pipeline,
+                event_id=clean_event_id,
+                final_mp4=final_path,
+                source_detail=source_detail,
+                camera_hint=camera_hint,
+                note=note,
+                no_upload=True,
+                faststart_preserved=faststart_preserved,
+                _holds_event_lock=True,
+            )
+
+        if not no_upload and not outcome.deduplicated and outcome.job is not None:
+            outcome.job = pipeline.upload_job(outcome.job.id)
+        return outcome
     except Exception:
         part_path.unlink(missing_ok=True)
         raise
@@ -415,6 +462,8 @@ def _finalize_ingested_mp4(
     note: str | None,
     no_upload: bool,
     faststart_preserved: bool,
+    *,
+    _holds_event_lock: bool = False,
 ) -> IngestItemOutcome:
     cfg = pipeline.config
     media_info = probe_media_or_stdlib(final_mp4, ffprobe_bin=cfg.capture.ffprobe_bin)
@@ -524,7 +573,9 @@ def _finalize_ingested_mp4(
         backend=backend_name,
         max_attempts=cfg.storage.max_attempts,
     )
-    refresh_event_multicam_fcpxml(pipeline, event_id, note=note)
+    refresh_event_multicam_fcpxml(
+        pipeline, event_id, note=note, _holds_event_lock=_holds_event_lock
+    )
 
     if not no_upload:
         job = pipeline.upload_job(job.id)
@@ -566,6 +617,27 @@ def _inbox_file_sort_key(path: Path) -> tuple[int, int, str]:
     return (2, 99, path.name)
 
 
+def list_event_dir_ingest_files(directory: Path) -> list[Path]:
+    """Return ordered ingestable files (`event.json` first, `front` second) in `directory`,
+    excluding temp files and excluding Tesla's low-res `event.mp4` preview when camera MP4s exist.
+    """
+    candidates = [
+        f
+        for f in directory.iterdir()
+        if f.is_file()
+        and not _is_temp_inbox_name(f.name)
+        and (
+            f.name.lower() in ("event.json", "thumb.png")
+            or f.name.lower().endswith(".mp4")
+        )
+    ]
+    has_camera_mp4s = any(TESLA_CLIP_FILENAME_RE.fullmatch(f.name) for f in candidates)
+    if has_camera_mp4s:
+        candidates = [f for f in candidates if f.name.lower() != "event.mp4"]
+    candidates.sort(key=_inbox_file_sort_key)
+    return candidates
+
+
 def scan_inbox(
     pipeline: LivecamPipeline,
     *,
@@ -603,19 +675,9 @@ def scan_inbox(
                     summary.errors.append(f"Skipping invalid inbox directory {entry.name!r}: {exc}")
                     continue
                 try:
-                    sub_files = [
-                        f
-                        for f in entry.iterdir()
-                        if f.is_file()
-                        and not _is_temp_inbox_name(f.name)
-                        and (
-                            f.name.lower() in ("event.json", "thumb.png")
-                            or f.name.lower().endswith(".mp4")
-                        )
-                    ]
+                    sub_files = list_event_dir_ingest_files(entry)
                 except OSError:
                     continue
-                sub_files.sort(key=_inbox_file_sort_key)
                 for f in sub_files:
                     work_items.append((ev_id, f, entry))
             elif entry.is_file() and entry.name.lower().endswith(".mp4"):
@@ -689,8 +751,13 @@ def scan_inbox(
         if delete_after:
             for bdir in candidate_dirs_for_cleanup:
                 try:
-                    if bdir.is_dir() and not any(bdir.iterdir()):
-                        bdir.rmdir()
+                    if bdir.is_dir():
+                        rem = list(bdir.iterdir())
+                        if len(rem) == 1 and rem[0].is_file() and rem[0].name.lower() == "event.mp4":
+                            rem[0].unlink(missing_ok=True)
+                            rem = []
+                        if not rem:
+                            bdir.rmdir()
                 except OSError:
                     pass
 
@@ -816,7 +883,9 @@ def _ffmpeg_stream_copy_trim(
 ) -> None:
     ffmpeg = resolve_binary(ffmpeg_bin, "Install ffmpeg to trim multi-track audio+video clips.")
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    part = dst_path.with_name(f".{dst_path.name}.trim.{os.getpid()}.part.mp4")
+    part = dst_path.with_name(
+        f".{dst_path.name}.trim.{os.getpid()}.{uuid.uuid4().hex[:8]}.part.mp4"
+    )
     cmd = [
         ffmpeg,
         "-y",
@@ -1021,17 +1090,21 @@ def _next_trim_event_id(
     end_sec: float,
 ) -> str:
     rec_root = Path(pipeline.config.general.recordings_dir).expanduser()
+    rec_root.mkdir(parents=True, exist_ok=True)
     tag = f"trim_{int(round(start_sec))}s-{int(round(end_sec))}s"
     stem = f"{base_event_id[:96]}_{tag}"
-    cand = validate_event_id(stem)
-    if not (rec_root / cand).exists() and not pipeline.queue.list_event_jobs(cand):
-        return cand
-    idx = 2
-    while True:
-        numbered = validate_event_id(f"{stem}_{idx}")
-        if not (rec_root / numbered).exists() and not pipeline.queue.list_event_jobs(numbered):
-            return numbered
-        idx += 1
+    with flock_guard(pipeline.state_dir / "trim_id.lock"):
+        cand = validate_event_id(stem)
+        if not (rec_root / cand).exists() and not pipeline.queue.list_event_jobs(cand):
+            (rec_root / cand).mkdir(parents=True, exist_ok=False)
+            return cand
+        idx = 2
+        while True:
+            numbered = validate_event_id(f"{stem}_{idx}")
+            if not (rec_root / numbered).exists() and not pipeline.queue.list_event_jobs(numbered):
+                (rec_root / numbered).mkdir(parents=True, exist_ok=False)
+                return numbered
+            idx += 1
 
 
 def trim_event_bundle(
@@ -1084,7 +1157,9 @@ def trim_event_bundle(
     if src_ev_json.is_file():
         dst_ev_json = out_ev_dir / "event.json"
         dst_ev_json.write_bytes(src_ev_json.read_bytes())
-        _mirror_metadata_to_local_dir(cfg, new_ev_id, dst_ev_json)
+        _mirror_metadata_to_local_dir(
+            cfg, new_ev_id, dst_ev_json, upload_lock_path=pipeline.upload_lock_path
+        )
 
     # Slice primary camera FIRST to lock exact GOP timestamps & canonical filename prefix!
     p_src = Path(primary_job.local_path)
@@ -1096,7 +1171,7 @@ def trim_event_bundle(
     )
 
     p_seg = parse_mp4_segment(p_src)
-    tmp_primary_out = out_ev_dir / f".primary.{os.getpid()}.mp4"
+    tmp_primary_out = out_ev_dir / f".primary.{os.getpid()}.{uuid.uuid4().hex[:8]}.mp4"
     if p_seg.num_tracks == 1:
         p_slice = slice_mp4_gop(p_src, tmp_primary_out, start_seconds=s_sec, end_seconds=e_sec)
         actual_in = p_slice.actual_start_seconds

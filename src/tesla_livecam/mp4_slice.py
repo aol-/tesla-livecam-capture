@@ -14,6 +14,7 @@ import mmap
 import os
 import struct
 import time
+import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -799,9 +800,7 @@ def _unescape_rbsp(nal_bytes: bytes | memoryview) -> bytes:
         return raw
     out = bytearray()
     n = len(raw)
-    if n > 0:
-        out.append(raw[0])
-    i = 1
+    i = 0
     while i < n:
         if i + 2 < n and raw[i] == 0 and raw[i + 1] == 0 and raw[i + 2] == 3:
             out.extend(b"\x00\x00")
@@ -1427,7 +1426,9 @@ def slice_and_concat_mp4(
 
     dst = Path(dst_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    part_path = dst.with_name(f".{dst.name}.part.{os.getpid()}.tmp")
+    part_path = dst.with_name(
+        f".{dst.name}.part.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    )
     hasher = hashlib.sha256()
     bytes_written = 0
 
