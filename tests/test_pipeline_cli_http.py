@@ -415,6 +415,7 @@ class TestLivecamHTTPServer(unittest.TestCase):
         finally:
             server.shutdown()
             server.close()
+            pipeline.close()
             thread.join(timeout=5)
             self.assertFalse(thread.is_alive())
 
@@ -438,6 +439,7 @@ class TestLivecamHTTPServer(unittest.TestCase):
         finally:
             server.shutdown()
             server.close()
+            pipeline.close()
             thread.join(timeout=5)
 
     def test_http_server_keepalive_after_413_and_chunked_encoding(self) -> None:
@@ -501,6 +503,7 @@ class TestLivecamHTTPServer(unittest.TestCase):
         finally:
             server.shutdown()
             server.close()
+            pipeline.close()
             thread.join(timeout=5)
             self.assertFalse(thread.is_alive())
 
@@ -674,6 +677,7 @@ class TestLivecamHTTPServer(unittest.TestCase):
         finally:
             server.shutdown()
             server.close()
+            pipeline.close()
             thread.join(timeout=5)
             self.assertFalse(thread.is_alive())
 
