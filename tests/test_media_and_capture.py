@@ -16,7 +16,6 @@ from unittest.mock import patch
 from tesla_livecam.capture import (
     AdbCaptureAdapter,
     CommandCaptureAdapter,
-    StreamCaptureAdapter,
     capture_recording,
 )
 from tesla_livecam.config import load_config
