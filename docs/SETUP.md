@@ -1,6 +1,25 @@
-# Setup Guide: 2026 Model Y, Capture Adapters, Storage & Daily Triggers
+# Setup Guide: 2026 Model Y 6-Camera USB ~30s Pipeline, Pixel 11 Pro Sync, Web Studio & Live-Cam
 
-This guide covers all one-time vehicle, account, phone, NLE editing, storage, webhook reminder, and desktop/daemon setup steps required to run `tesla-livecam` (`v0.2.0`) every day with a **2026 Model Y**.
+This guide covers all vehicle, glovebox SBC (`lubaxe/glovebox`), Pixel 11 Pro (512 GB deferred-Wi-Fi buffer), 6-Camera Web Studio, Live-Cam capture adapter, storage, and daemon setup steps for `tesla-livecam` (`v0.3.0`) with a **2026 Model Y**.
+
+---
+
+## 0. High-Quality 6-Camera ~30s USB -> Pixel 11 Pro -> Home Wi-Fi Studio Workflow
+
+Because remote Sentry Mode Live Camera streams low-bitrate WebRTC video, full-resolution **2026 Model Y (HW4)** footage (`front` `2896x1876` + 5 surround cameras `1448x938` with embedded `0x424242` H.264 SEI telemetry and `udta` city/street tags) comes from the glovebox USB drive:
+
+1. **Glovebox USB-Gadget SBC (`Radxa Cubie A7Z` or `Raspberry Pi Zero 2 W` running `lubaxe/glovebox`)**:
+   - Copy the `tesla-livecam` folder (`src/tesla_livecam/`) onto the SBC at `/opt/tesla-livecam/src` (requires only `python3 >= 3.11` stdlib — **no `ffmpeg` installation needed**).
+   - Enable `contrib/sbc/tesla-clip30-watch.service` (or invoke `contrib/sbc/glovebox-post-snapshot.sh` from your USB snapshot hook).
+   - When you tap the Dashcam Save icon, honk, or trigger Sentry Mode, `tesla-livecam clip30` slices the last `~30s` (`t_trigger + 5s` post-pad, stitching seamlessly across 1-minute segment boundaries) into `<out_dir>/<event_id>/YYYY-MM-DD_HH-MM-SS-<camera>.mp4` (`+faststart`, `front` + `event.json` first).
+2. **Wireless Transfer to Pixel 11 Pro (512 GB Local Storage)**:
+   - **Recommended (Zero-IP-Config): Syncthing-Fork**: Point Syncthing on the SBC at `out_dir` (`/var/lib/tesla-livecam/outbox`) and **Syncthing-Fork** on your Pixel 11 Pro at `/storage/emulated/0/TeslaClip30` (set to Wi-Fi / Hotspot only). Because `clip30` writes via hidden `.<name>.part.<pid>.tmp` + `fsync()` + `os.replace()` and writes `event.json` + `*-front.mp4` first, your primary 4K front clip arrives on the phone within seconds even across Android 11–17's randomized `192.168.<random>.0/24` hotspot subnets.
+   - **Alternative: Direct Hotspot Gateway HTTP PUT**: `clip30` automatically detects the Pixel 11 Pro's randomized hotspot IP from `/proc/net/route` (`{gateway_ip}` / `$GATEWAY_IP`) when configured with `--push-url "http://{gateway_ip}:8080/TeslaClip30/{event_id}/{filename}"` or `--gateway-port 8787`.
+3. **Deferred Home Wi-Fi Upload to Linux Workstation (`tesla-livecam serve`)**:
+   - All ~30s 6-camera bundles (`~70–110 MB` each) buffer locally on your 512 GB Pixel 11 Pro with zero mobile data usage.
+   - Configure **FolderSync** / **Syncthing-Fork** on the Pixel 11 Pro (SSID-restricted to your Home Wi-Fi) to drop `<event_id>/` folders into `~/Videos/tesla-livecam-inbox/` on your Linux workstation — **or** run `contrib/sbc/pixel-home-wifi-upload.sh` in Termux/Tasker to stream `PUT http://<workstation>:8787/ingest/<event_id>/<filename>` with `X-SHA256` verification.
+4. **Edit Anytime in the Synchronized 6-Camera Web Studio (`http://<workstation>:8787/`)**:
+   - Select any synced event in your browser, scrub all 6 cameras in lockstep, inspect `0x424242` SEI speed/gear/Autopilot/GPS telemetry, set In/Out trim markers, and export lossless `+faststart` trimmed clips + multi-camera **FCPXML v1.10** sidecars (`ExportDash`-compatible directory structure preserved end-to-end).
 
 ---
 

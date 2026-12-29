@@ -1,4 +1,6 @@
-"""Local HTTP trigger, One-Tap Web Control Deck, and Range media server for tesla-livecam."""
+"""Local HTTP trigger, 6-Camera Synchronized Web Studio, deferred-Wi-Fi streaming ingest,
+lossless In/Out trimmer, and Range media server for tesla-livecam.
+"""
 
 from __future__ import annotations
 
@@ -21,13 +23,27 @@ from tesla_livecam.errors import (
     AdapterUnavailableError,
     CaptureError,
     ConfigError,
+    IngestError,
     MediaValidationError,
     QueueError,
 )
+from tesla_livecam.ingest import (
+    MAX_INGEST_BYTES,
+    IngestTooLargeError,
+    get_event_payload,
+    ingest_event_stream,
+    list_events_payload,
+    refresh_event_multicam_fcpxml,
+    scan_inbox,
+    trim_event_bundle,
+    trim_single_job,
+)
 from tesla_livecam.models import (
     CAMERA_ANGLE_PRESETS,
+    TESLA_USB_CAMERAS,
     VALID_JOB_STATUSES,
     normalize_camera_name,
+    validate_event_id,
 )
 from tesla_livecam.notify import send_notification
 from tesla_livecam.pipeline import LivecamPipeline
@@ -38,6 +54,7 @@ logger = logging.getLogger(__name__)
 
 MAX_POST_BODY_BYTES = 65536
 MEDIA_CHUNK_BYTES = 65536
+INGEST_STREAM_CHUNK_BYTES = 65536
 VALID_CAPTURE_ADAPTERS = ("adb", "stream", "command", "fixture")
 
 _MANIFEST_PAYLOAD: dict[str, Any] = {
@@ -55,6 +72,7 @@ def _render_web_ui_html() -> str:
         f'              <option value="{cam}">{cam}</option>'
         for cam in CAMERA_ANGLE_PRESETS
     )
+    usb_cams_json = json.dumps(list(TESLA_USB_CAMERAS))
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -88,7 +106,7 @@ def _render_web_ui_html() -> str:
       padding: 16px;
     }}
     .container {{
-      max-width: 820px;
+      max-width: 1180px;
       margin: 0 auto;
       display: grid;
       gap: 16px;
@@ -102,12 +120,12 @@ def _render_web_ui_html() -> str:
     }}
     .title-wrap h1 {{
       margin: 0;
-      font-size: 1.35rem;
+      font-size: 1.4rem;
       letter-spacing: -0.01em;
     }}
     .subtitle {{
       margin: 2px 0 0;
-      font-size: 0.85rem;
+      font-size: 0.86rem;
       color: var(--muted);
     }}
     .pill {{
@@ -129,6 +147,18 @@ def _render_web_ui_html() -> str:
       border-radius: var(--radius);
       padding: 16px;
     }}
+    .section-head {{
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 12px;
+    }}
+    .section-head h2 {{
+      margin: 0;
+      font-size: 1.08rem;
+    }}
     .banner-warn {{
       border-color: rgba(217, 119, 6, 0.6);
       background: rgba(217, 119, 6, 0.11);
@@ -148,8 +178,8 @@ def _render_web_ui_html() -> str:
       width: 100%;
       border: none;
       border-radius: 12px;
-      padding: 18px 20px;
-      font-size: 1.12rem;
+      padding: 16px 20px;
+      font-size: 1.08rem;
       font-weight: 700;
       color: #fff;
       background: var(--accent);
@@ -165,28 +195,35 @@ def _render_web_ui_html() -> str:
       gap: 8px;
       margin-top: 12px;
     }}
-    .preset-btn {{
-      padding: 10px 8px;
+    .preset-btn, .sec-btn {{
+      padding: 9px 12px;
       border-radius: 10px;
       border: 1px solid var(--border);
       background: var(--panel-2);
       color: var(--text);
       font-weight: 600;
-      font-size: 0.92rem;
+      font-size: 0.88rem;
       cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
     }}
-    .preset-btn.active {{
+    .preset-btn.active, .sec-btn.accent {{
       border-color: var(--accent);
-      background: rgba(232, 33, 39, 0.18);
+      background: rgba(232, 33, 39, 0.2);
       color: #fff;
     }}
+    .sec-btn:hover:not(:disabled) {{ border-color: var(--accent); }}
+    .sec-btn:disabled {{ opacity: 0.55; cursor: not-allowed; }}
     .form-grid {{
       display: grid;
       grid-template-columns: 1fr 1fr;
       gap: 10px;
       margin-top: 12px;
     }}
-    @media (max-width: 600px) {{
+    @media (max-width: 680px) {{
       .form-grid {{ grid-template-columns: 1fr; }}
     }}
     label.field {{
@@ -195,14 +232,14 @@ def _render_web_ui_html() -> str:
       font-size: 0.82rem;
       color: var(--muted);
     }}
-    input, select {{
+    input[type="text"], input[type="password"], input[type="number"], select {{
       width: 100%;
-      padding: 10px 12px;
+      padding: 9px 12px;
       border-radius: 10px;
       border: 1px solid var(--border);
       background: var(--panel-2);
       color: var(--text);
-      font-size: 0.95rem;
+      font-size: 0.94rem;
     }}
     .action-status {{
       margin-top: 10px;
@@ -212,6 +249,139 @@ def _render_web_ui_html() -> str:
     }}
     .action-status.ok {{ color: #7ae5a6; }}
     .action-status.err {{ color: #fca5a5; }}
+    .multicam-toolbar {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      margin-bottom: 12px;
+    }}
+    .multicam-toolbar select {{
+      flex: 1 1 280px;
+    }}
+    .telemetry-hud {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 12px;
+    }}
+    .hud-chip {{
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }}
+    .hud-chip.sei {{
+      border-color: rgba(31, 157, 85, 0.55);
+      color: #86efac;
+      background: rgba(31, 157, 85, 0.13);
+    }}
+    .multicam-grid {{
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+    }}
+    @media (max-width: 920px) {{
+      .multicam-grid {{ grid-template-columns: repeat(2, 1fr); }}
+    }}
+    @media (max-width: 560px) {{
+      .multicam-grid {{ grid-template-columns: 1fr; }}
+    }}
+    .multicam-grid.solo-mode {{
+      grid-template-columns: 1fr;
+    }}
+    .cam-tile {{
+      position: relative;
+      background: #05070a;
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      overflow: hidden;
+      display: grid;
+    }}
+    .cam-tile.focused {{
+      border-color: var(--accent);
+    }}
+    .cam-tile video {{
+      width: 100%;
+      aspect-ratio: 16 / 10;
+      object-fit: contain;
+      background: #000;
+      display: block;
+    }}
+    .multicam-grid.solo-mode .cam-tile video {{
+      max-height: 540px;
+    }}
+    .cam-label-bar {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 5px 9px;
+      font-size: 0.76rem;
+      background: rgba(19, 26, 34, 0.92);
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+    }}
+    .cam-label-bar strong {{ color: var(--text); }}
+    .transport-bar {{
+      margin-top: 12px;
+      padding: 12px;
+      border-radius: 11px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      display: grid;
+      gap: 10px;
+    }}
+    .transport-controls {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }}
+    .time-readout {{
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.88rem;
+      color: var(--text);
+      margin-left: auto;
+    }}
+    input[type="range"].scrubber {{
+      width: 100%;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }}
+    .trim-box {{
+      margin-top: 12px;
+      padding: 12px;
+      border-radius: 11px;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      display: grid;
+      gap: 10px;
+    }}
+    .trim-row {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: flex-end;
+    }}
+    .trim-row .field {{
+      flex: 1 1 130px;
+    }}
+    .cam-checks {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 0.82rem;
+      color: var(--muted);
+    }}
+    .cam-checks label {{
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+    }}
     .queue-bar {{
       display: flex;
       flex-wrap: wrap;
@@ -305,8 +475,8 @@ def _render_web_ui_html() -> str:
   <main class="container">
     <header class="header">
       <div class="title-wrap">
-        <h1>Tesla Live-Cam Studio</h1>
-        <p class="subtitle">One-Tap 2026 Model Y Capture &amp; NLE Auto-Upload</p>
+        <h1>Tesla Live-Cam &amp; 6-Camera USB Studio</h1>
+        <p class="subtitle">2026 Model Y Lossless ~30s 6-Cam Sync, In/Out Trimmer, SEI Telemetry &amp; One-Tap Capture</p>
       </div>
       <div id="readiness-pill" class="pill">Checking readiness...</div>
     </header>
@@ -316,7 +486,76 @@ def _render_web_ui_html() -> str:
       <ul id="readiness-issues"></ul>
     </section>
 
+    <section class="card" id="multicam-studio-card">
+      <div class="section-head">
+        <h2>6-Camera Synchronized USB Event Editor &amp; Lossless In/Out Trimmer</h2>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+          <button id="scan-inbox-btn" class="sec-btn" type="button">Scan Pixel Inbox</button>
+          <button id="refresh-events-btn" class="sec-btn" type="button">Refresh Events</button>
+        </div>
+      </div>
+
+      <div class="multicam-toolbar">
+        <select id="event-select" aria-label="Select synced multi-camera event">
+          <option value="">No synced 6-camera events yet (drop clips in inbox or PUT /ingest)</option>
+        </select>
+        <a id="event-fcpxml-link" class="sec-btn" href="#" hidden download>Download Multicam FCPXML</a>
+      </div>
+
+      <div id="event-telemetry-hud" class="telemetry-hud" hidden></div>
+
+      <div id="multicam-grid" class="multicam-grid">
+        <div class="empty" style="grid-column: 1 / -1;">
+          Sync a ~30s 6-camera USB bundle from your Pixel 11 Pro (or open any capture below) to scrub all angles in sync and export lossless trims.
+        </div>
+      </div>
+
+      <div id="transport-bar" class="transport-bar" hidden>
+        <input id="master-scrubber" class="scrubber" type="range" min="0" max="30" step="0.02" value="0" aria-label="Timeline scrubber">
+        <div class="transport-controls">
+          <button id="play-pause-btn" class="sec-btn accent" type="button">Play All</button>
+          <button id="step-back-gop-btn" class="sec-btn" type="button">-0.75s GOP</button>
+          <button id="step-fwd-gop-btn" class="sec-btn" type="button">+0.75s GOP</button>
+          <button id="solo-toggle-btn" class="sec-btn" type="button">Grid (All Cams)</button>
+          <select id="speed-select" style="width:auto;" aria-label="Playback speed">
+            <option value="0.5">0.5x</option>
+            <option value="1" selected>1.0x</option>
+            <option value="2">2.0x</option>
+          </select>
+          <span id="time-readout" class="time-readout">0.00s / 0.00s</span>
+        </div>
+      </div>
+
+      <div id="trim-panel" class="trim-box" hidden>
+        <div class="trim-row">
+          <label class="field">
+            <span>In Point (seconds)</span>
+            <input id="trim-in-input" type="number" min="0" step="0.05" value="0">
+          </label>
+          <button id="set-in-btn" class="sec-btn" type="button">Set In [I]</button>
+          <label class="field">
+            <span>Out Point (seconds)</span>
+            <input id="trim-out-input" type="number" min="0.1" step="0.05" value="30">
+          </label>
+          <button id="set-out-btn" class="sec-btn" type="button">Set Out [O]</button>
+          <label class="field" style="flex: 2 1 200px;">
+            <span>Trim Note (embedded into sidecar &amp; FCPXML)</span>
+            <input id="trim-note-input" type="text" maxlength="240" placeholder="e.g. door ding highlight">
+          </label>
+        </div>
+        <div id="trim-cam-checks" class="cam-checks"></div>
+        <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center;">
+          <button id="trim-export-btn" class="sec-btn accent" type="button">Export Lossless Trim (+faststart, SEI &amp; FCPXML)</button>
+          <a id="trim-result-fcpxml" class="sec-btn" href="#" hidden download>Download Trimmed FCPXML</a>
+          <span id="trim-status" class="action-status" style="margin-top:0;"></span>
+        </div>
+      </div>
+    </section>
+
     <section class="card">
+      <div class="section-head">
+        <h2>One-Tap Live-Cam Capture Deck</h2>
+      </div>
       <button id="capture-btn" class="capture-btn" type="button">Capture Live-Cam Now</button>
 
       <div class="presets" role="group" aria-label="Capture duration presets">
@@ -366,7 +605,15 @@ def _render_web_ui_html() -> str:
   <script>
     (() => {{
       const TOKEN_KEY = "tesla_livecam_token";
+      const USB_CAM_ORDER = {usb_cams_json};
       let selectedDuration = 15;
+      let eventsCache = [];
+      let activeMode = null; // {{ type: "event", event: ... }} | {{ type: "job", job: ... }}
+      let videoElements = [];
+      let masterVideo = null;
+      let focusedCam = null;
+      let soloMode = false;
+      let isScrubbing = false;
 
       const captureBtn = document.getElementById("capture-btn");
       const retryBtn = document.getElementById("retry-btn");
@@ -382,6 +629,32 @@ def _render_web_ui_html() -> str:
       const jobsListEl = document.getElementById("jobs-list");
       const presetButtons = Array.from(document.querySelectorAll(".preset-btn"));
 
+      const eventSelect = document.getElementById("event-select");
+      const scanInboxBtn = document.getElementById("scan-inbox-btn");
+      const refreshEventsBtn = document.getElementById("refresh-events-btn");
+      const eventFcpxmlLink = document.getElementById("event-fcpxml-link");
+      const telemetryHud = document.getElementById("event-telemetry-hud");
+      const multicamGrid = document.getElementById("multicam-grid");
+      const transportBar = document.getElementById("transport-bar");
+      const masterScrubber = document.getElementById("master-scrubber");
+      const playPauseBtn = document.getElementById("play-pause-btn");
+      const stepBackGopBtn = document.getElementById("step-back-gop-btn");
+      const stepFwdGopBtn = document.getElementById("step-fwd-gop-btn");
+      const soloToggleBtn = document.getElementById("solo-toggle-btn");
+      const speedSelect = document.getElementById("speed-select");
+      const timeReadout = document.getElementById("time-readout");
+
+      const trimPanel = document.getElementById("trim-panel");
+      const trimInInput = document.getElementById("trim-in-input");
+      const trimOutInput = document.getElementById("trim-out-input");
+      const setInBtn = document.getElementById("set-in-btn");
+      const setOutBtn = document.getElementById("set-out-btn");
+      const trimNoteInput = document.getElementById("trim-note-input");
+      const trimCamChecks = document.getElementById("trim-cam-checks");
+      const trimExportBtn = document.getElementById("trim-export-btn");
+      const trimResultFcpxml = document.getElementById("trim-result-fcpxml");
+      const trimStatusEl = document.getElementById("trim-status");
+
       try {{
         const savedToken = window.sessionStorage.getItem(TOKEN_KEY) || "";
         if (savedToken) {{
@@ -391,6 +664,13 @@ def _render_web_ui_html() -> str:
 
       function getToken() {{
         return (tokenInput.value || "").trim();
+      }}
+
+      function withTokenQuery(urlPath) {{
+        const token = getToken();
+        if (!token) return urlPath;
+        const sep = urlPath.includes("?") ? "&" : "?";
+        return urlPath + sep + "token=" + encodeURIComponent(token);
       }}
 
       tokenInput.addEventListener("input", () => {{
@@ -403,6 +683,7 @@ def _render_web_ui_html() -> str:
           }}
         }} catch (_err) {{}}
         refreshJobs();
+        refreshEvents(true);
       }});
 
       presetButtons.forEach((btn) => {{
@@ -420,6 +701,11 @@ def _render_web_ui_html() -> str:
         actionStatus.className = "action-status" + (kind ? " " + kind : "");
       }}
 
+      function setTrimStatus(message, kind) {{
+        trimStatusEl.textContent = message;
+        trimStatusEl.className = "action-status" + (kind ? " " + kind : "");
+      }}
+
       function clearChildren(el) {{
         while (el.firstChild) {{
           el.removeChild(el.firstChild);
@@ -429,6 +715,13 @@ def _render_web_ui_html() -> str:
       function makeBadge(text, extraClass) {{
         const span = document.createElement("span");
         span.className = extraClass ? "badge " + extraClass : "badge";
+        span.textContent = text;
+        return span;
+      }}
+
+      function makeHudChip(text, isSei) {{
+        const span = document.createElement("span");
+        span.className = isSei ? "hud-chip sei" : "hud-chip";
         span.textContent = text;
         return span;
       }}
@@ -443,12 +736,402 @@ def _render_web_ui_html() -> str:
       }}
 
       function buildMediaUrl(jobId) {{
-        const base = "/media/" + encodeURIComponent(jobId);
-        const token = getToken();
-        if (token) {{
-          return base + "?token=" + encodeURIComponent(token);
+        return withTokenQuery("/media/" + encodeURIComponent(jobId));
+      }}
+
+      function syncAllVideos(targetTime) {{
+        videoElements.forEach((item) => {{
+          try {{
+            if (Math.abs(item.video.currentTime - targetTime) > 0.08) {{
+              item.video.currentTime = targetTime;
+            }}
+          }} catch (_err) {{}}
+        }});
+      }}
+
+      function updateTimeReadout() {{
+        if (!masterVideo) return;
+        const cur = Number.isFinite(masterVideo.currentTime) ? masterVideo.currentTime : 0;
+        const dur = Number.isFinite(masterVideo.duration) ? masterVideo.duration : Number(masterScrubber.max) || 0;
+        if (!isScrubbing && dur > 0) {{
+          masterScrubber.max = String(dur.toFixed(3));
+          masterScrubber.value = String(cur);
         }}
-        return base;
+        timeReadout.textContent = cur.toFixed(2) + "s / " + dur.toFixed(2) + "s";
+      }}
+
+      function applySoloView() {{
+        multicamGrid.classList.toggle("solo-mode", soloMode);
+        soloToggleBtn.textContent = soloMode ? "Show All 6 Cams" : "Solo Focused Cam";
+        videoElements.forEach((item) => {{
+          const isFocused = item.camera === focusedCam;
+          item.tile.classList.toggle("focused", isFocused);
+          item.tile.hidden = soloMode && !isFocused;
+        }});
+      }}
+
+      function mountStudioVideos(items, durationHint, eventMeta, seiSummary, fcpxmlUrl) {{
+        videoElements.forEach((item) => {{
+          try {{ item.video.pause(); item.video.removeAttribute("src"); }} catch (_e) {{}}
+        }});
+        videoElements = [];
+        masterVideo = null;
+        clearChildren(multicamGrid);
+        clearChildren(telemetryHud);
+        clearChildren(trimCamChecks);
+        trimResultFcpxml.hidden = true;
+        setTrimStatus("", "");
+
+        if (!items || items.length === 0) {{
+          transportBar.hidden = true;
+          trimPanel.hidden = true;
+          telemetryHud.hidden = true;
+          eventFcpxmlLink.hidden = true;
+          const empty = document.createElement("div");
+          empty.className = "empty";
+          empty.style.gridColumn = "1 / -1";
+          empty.textContent = "No camera streams in selection.";
+          multicamGrid.appendChild(empty);
+          return;
+        }}
+
+        if (fcpxmlUrl) {{
+          eventFcpxmlLink.href = withTokenQuery(fcpxmlUrl);
+          eventFcpxmlLink.hidden = false;
+        }} else {{
+          eventFcpxmlLink.hidden = true;
+        }}
+
+        // Render metadata & 0x424242 SEI Telemetry HUD
+        if (eventMeta && typeof eventMeta === "object") {{
+          if (eventMeta.timestamp) telemetryHud.appendChild(makeHudChip("Trigger: " + eventMeta.timestamp, false));
+          const loc = [eventMeta.street, eventMeta.city].filter(Boolean).join(", ");
+          if (loc) telemetryHud.appendChild(makeHudChip("Location: " + loc, false));
+          if (eventMeta.reason) telemetryHud.appendChild(makeHudChip("Reason: " + eventMeta.reason, false));
+        }}
+        if (seiSummary && seiSummary.has_sei) {{
+          telemetryHud.appendChild(makeHudChip("0x424242 SEI (" + seiSummary.sei_frame_count + "f)", true));
+          if (typeof seiSummary.max_speed_mph === "number") {{
+            telemetryHud.appendChild(makeHudChip("Peak: " + seiSummary.max_speed_mph.toFixed(1) + " mph", true));
+          }}
+          if (Array.isArray(seiSummary.gear_states) && seiSummary.gear_states.length) {{
+            telemetryHud.appendChild(makeHudChip("Gear: " + seiSummary.gear_states.join("/"), true));
+          }}
+          if (Array.isArray(seiSummary.autopilot_states) && seiSummary.autopilot_states.length) {{
+            telemetryHud.appendChild(makeHudChip("AP: " + seiSummary.autopilot_states.join("/"), true));
+          }}
+          if (typeof seiSummary.last_lat === "number" && typeof seiSummary.last_lon === "number") {{
+            telemetryHud.appendChild(makeHudChip("GPS: " + seiSummary.last_lat.toFixed(5) + ", " + seiSummary.last_lon.toFixed(5), true));
+          }}
+          if (typeof seiSummary.peak_accel_mps2 === "number") {{
+            telemetryHud.appendChild(makeHudChip("Peak Accel: " + seiSummary.peak_accel_mps2.toFixed(2) + " m/s²", true));
+          }}
+        }}
+        telemetryHud.hidden = telemetryHud.childElementCount === 0;
+
+        focusedCam = items[0].camera;
+        soloMode = items.length === 1;
+
+        items.forEach((entry, idx) => {{
+          const tile = document.createElement("div");
+          tile.className = "cam-tile" + (idx === 0 ? " focused" : "");
+
+          const vid = document.createElement("video");
+          vid.playsInline = true;
+          vid.preload = "metadata";
+          vid.muted = idx > 0;
+          vid.controls = false;
+          vid.src = buildMediaUrl(entry.job.id);
+          vid.playbackRate = Number(speedSelect.value) || 1.0;
+
+          tile.addEventListener("click", () => {{
+            focusedCam = entry.camera;
+            applySoloView();
+          }});
+          tile.addEventListener("dblclick", () => {{
+            focusedCam = entry.camera;
+            soloMode = !soloMode;
+            applySoloView();
+          }});
+
+          const bar = document.createElement("div");
+          bar.className = "cam-label-bar";
+          const left = document.createElement("strong");
+          left.textContent = entry.camera;
+          const right = document.createElement("span");
+          right.textContent = (entry.job.width && entry.job.height)
+            ? (entry.job.width + "x" + entry.job.height)
+            : "";
+          bar.appendChild(left);
+          bar.appendChild(right);
+
+          tile.appendChild(vid);
+          tile.appendChild(bar);
+          multicamGrid.appendChild(tile);
+          videoElements.push({{ camera: entry.camera, video: vid, tile: tile, job: entry.job }});
+
+          if (idx === 0) {{
+            masterVideo = vid;
+            vid.addEventListener("loadedmetadata", () => {{
+              const d = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : durationHint;
+              masterScrubber.max = String((d || 30).toFixed(3));
+              trimOutInput.value = String((d || 30).toFixed(2));
+              updateTimeReadout();
+            }});
+            vid.addEventListener("timeupdate", () => {{
+              updateTimeReadout();
+              if (!vid.paused) {{
+                syncAllVideos(vid.currentTime);
+              }}
+            }});
+            vid.addEventListener("ended", () => {{
+              playPauseBtn.textContent = "Play All";
+            }});
+          }}
+
+          // Camera checkbox for multi-camera trim
+          if (items.length > 1) {{
+            const lbl = document.createElement("label");
+            const cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.checked = true;
+            cb.value = entry.camera;
+            lbl.appendChild(cb);
+            lbl.appendChild(document.createTextNode(entry.camera));
+            trimCamChecks.appendChild(lbl);
+          }}
+        }});
+
+        const dur = durationHint && durationHint > 0 ? durationHint : 30;
+        masterScrubber.value = "0";
+        masterScrubber.max = String(dur.toFixed(3));
+        trimInInput.value = "0.00";
+        trimOutInput.value = String(dur.toFixed(2));
+        playPauseBtn.textContent = "Play All";
+        transportBar.hidden = false;
+        trimPanel.hidden = false;
+        applySoloView();
+        updateTimeReadout();
+      }}
+
+      function loadEventIntoStudio(ev) {{
+        if (!ev) return;
+        activeMode = {{ type: "event", event: ev }};
+        const camsMap = ev.cameras || {{}};
+        const ordered = [];
+        USB_CAM_ORDER.forEach((c) => {{
+          if (camsMap[c]) ordered.push({{ camera: c, job: camsMap[c] }});
+        }});
+        Object.keys(camsMap).forEach((k) => {{
+          if (!USB_CAM_ORDER.includes(k)) ordered.push({{ camera: k, job: camsMap[k] }});
+        }});
+        mountStudioVideos(
+          ordered,
+          ev.duration_seconds || 30,
+          ev.event_meta || {{}},
+          ev.sei_summary || null,
+          ev.event_fcpxml_url || null
+        );
+      }}
+
+      function loadJobIntoStudio(job) {{
+        if (!job) return;
+        activeMode = {{ type: "job", job: job }};
+        eventSelect.value = "";
+        mountStudioVideos(
+          [{{ camera: job.camera || "clip", job: job }}],
+          job.duration_seconds || 15,
+          {{}},
+          job.sei_summary || null,
+          job.fcpxml_path ? ("/fcpxml/" + encodeURIComponent(job.id)) : null
+        );
+        document.getElementById("multicam-studio-card").scrollIntoView({{ behavior: "smooth" }});
+      }}
+
+      eventSelect.addEventListener("change", () => {{
+        const chosenId = eventSelect.value;
+        const found = eventsCache.find((e) => e.event_id === chosenId);
+        if (found) loadEventIntoStudio(found);
+      }});
+
+      playPauseBtn.addEventListener("click", async () => {{
+        if (!masterVideo) return;
+        if (masterVideo.paused) {{
+          const t = masterVideo.currentTime;
+          syncAllVideos(t);
+          await Promise.all(videoElements.map((item) => item.video.play().catch(() => {{}})));
+          playPauseBtn.textContent = "Pause All";
+        }} else {{
+          videoElements.forEach((item) => item.video.pause());
+          playPauseBtn.textContent = "Play All";
+        }}
+      }});
+
+      function stepBy(deltaSec) {{
+        if (!masterVideo) return;
+        videoElements.forEach((item) => item.video.pause());
+        playPauseBtn.textContent = "Play All";
+        const dur = Number.isFinite(masterVideo.duration) ? masterVideo.duration : Number(masterScrubber.max) || 30;
+        const next = Math.max(0, Math.min(dur, (masterVideo.currentTime || 0) + deltaSec));
+        masterVideo.currentTime = next;
+        syncAllVideos(next);
+        updateTimeReadout();
+      }}
+
+      stepBackGopBtn.addEventListener("click", () => stepBy(-0.75));
+      stepFwdGopBtn.addEventListener("click", () => stepBy(0.75));
+
+      soloToggleBtn.addEventListener("click", () => {{
+        if (videoElements.length <= 1) return;
+        soloMode = !soloMode;
+        applySoloView();
+      }});
+
+      speedSelect.addEventListener("change", () => {{
+        const rate = Number(speedSelect.value) || 1.0;
+        videoElements.forEach((item) => {{ item.video.playbackRate = rate; }});
+      }});
+
+      masterScrubber.addEventListener("input", () => {{
+        isScrubbing = true;
+        const target = Number(masterScrubber.value) || 0;
+        if (masterVideo) masterVideo.currentTime = target;
+        syncAllVideos(target);
+        timeReadout.textContent = target.toFixed(2) + "s / " + (Number(masterScrubber.max) || 0).toFixed(2) + "s";
+      }});
+      masterScrubber.addEventListener("change", () => {{ isScrubbing = false; }});
+
+      setInBtn.addEventListener("click", () => {{
+        if (!masterVideo) return;
+        trimInInput.value = (masterVideo.currentTime || 0).toFixed(2);
+      }});
+      setOutBtn.addEventListener("click", () => {{
+        if (!masterVideo) return;
+        trimOutInput.value = Math.max(0.1, masterVideo.currentTime || 0).toFixed(2);
+      }});
+
+      trimExportBtn.addEventListener("click", async () => {{
+        if (!activeMode) return;
+        const startSec = Number(trimInInput.value);
+        const endSec = Number(trimOutInput.value);
+        if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec || startSec < 0) {{
+          setTrimStatus("Out point must be greater than In point (>= 0s).", "err");
+          return;
+        }}
+        const noteVal = (trimNoteInput.value || "").trim();
+        trimExportBtn.disabled = true;
+        trimResultFcpxml.hidden = true;
+        setTrimStatus("Losslessly slicing GOPs (+faststart, preserving 0x424242 SEI)...", "");
+
+        try {{
+          let url = "";
+          const payload = {{ start_seconds: startSec, end_seconds: endSec }};
+          if (noteVal) payload.note = noteVal;
+
+          if (activeMode.type === "event") {{
+            url = "/events/" + encodeURIComponent(activeMode.event.event_id) + "/trim";
+            const checkedCams = Array.from(trimCamChecks.querySelectorAll("input[type=checkbox]:checked"))
+              .map((cb) => cb.value);
+            if (checkedCams.length > 0) {{
+              payload.cameras = checkedCams;
+            }}
+          }} else {{
+            url = "/jobs/" + encodeURIComponent(activeMode.job.id) + "/trim";
+          }}
+
+          const resp = await fetch(url, {{
+            method: "POST",
+            headers: buildAuthHeaders(),
+            body: JSON.stringify(payload),
+          }});
+          const data = await resp.json().catch(() => ({{}}));
+          if (!resp.ok) {{
+            setTrimStatus("Trim failed (" + resp.status + "): " + (data.error || "Unknown error"), "err");
+          }} else {{
+            const rangeTxt = "[" + Number(data.actual_start_seconds || startSec).toFixed(2) + "s .. " +
+                             Number(data.actual_end_seconds || endSec).toFixed(2) + "s]";
+            setTrimStatus("Exported lossless trim " + rangeTxt + " -> " + (data.event_id || (data.job && data.job.filename) || "ok"), "ok");
+            const fcpxmlHref = data.event_fcpxml_url || data.fcpxml_url;
+            if (fcpxmlHref) {{
+              trimResultFcpxml.href = withTokenQuery(fcpxmlHref);
+              trimResultFcpxml.hidden = false;
+            }}
+            await Promise.all([refreshEvents(false, data.event_id || null), refreshJobs(), refreshHealth()]);
+          }}
+        }} catch (err) {{
+          setTrimStatus("Trim error: " + String(err), "err");
+        }} finally {{
+          trimExportBtn.disabled = false;
+        }}
+      }});
+
+      scanInboxBtn.addEventListener("click", async () => {{
+        scanInboxBtn.disabled = true;
+        setStatus("Scanning Pixel 11 Pro inbox directory...", "");
+        try {{
+          const resp = await fetch("/ingest/scan", {{
+            method: "POST",
+            headers: buildAuthHeaders(),
+            body: JSON.stringify({{}}),
+          }});
+          const data = await resp.json().catch(() => ({{}}));
+          if (!resp.ok) {{
+            setStatus("Inbox scan failed (" + resp.status + "): " + (data.error || "Unknown error"), "err");
+          }} else {{
+            setStatus(
+              "Inbox scan complete: ingested=" + (data.ingested || 0) +
+              ", deduplicated=" + (data.deduplicated || 0) +
+              ", deferred=" + (data.deferred_unready || 0),
+              (data.errors && data.errors.length) ? "err" : "ok"
+            );
+          }}
+        }} catch (err) {{
+          setStatus("Inbox scan error: " + String(err), "err");
+        }} finally {{
+          scanInboxBtn.disabled = false;
+          await Promise.all([refreshEvents(false), refreshJobs(), refreshHealth()]);
+        }}
+      }});
+
+      refreshEventsBtn.addEventListener("click", () => refreshEvents(false));
+
+      async function refreshEvents(preserveSelection, selectEventId) {{
+        try {{
+          const resp = await fetch("/events?limit=50", {{ cache: "no-store" }});
+          if (!resp.ok) return;
+          const data = await resp.json();
+          eventsCache = Array.isArray(data.events) ? data.events : [];
+          const prevVal = selectEventId || (preserveSelection ? eventSelect.value : eventSelect.value);
+          clearChildren(eventSelect);
+
+          if (eventsCache.length === 0) {{
+            const opt = document.createElement("option");
+            opt.value = "";
+            opt.textContent = "No synced 6-camera events yet (drop clips in inbox or PUT /ingest)";
+            eventSelect.appendChild(opt);
+            return;
+          }}
+
+          eventsCache.forEach((ev) => {{
+            const opt = document.createElement("option");
+            opt.value = ev.event_id;
+            const loc = ev.event_meta && (ev.event_meta.city || ev.event_meta.street)
+              ? " — " + [ev.event_meta.street, ev.event_meta.city].filter(Boolean).join(", ")
+              : "";
+            const seiTag = ev.has_sei ? " [SEI]" : "";
+            opt.textContent = ev.event_id + " (" + ev.camera_count + " cams, " +
+                              Number(ev.duration_seconds || 0).toFixed(1) + "s)" + seiTag + loc;
+            eventSelect.appendChild(opt);
+          }});
+
+          const targetEv = eventsCache.find((e) => e.event_id === prevVal) || eventsCache[0];
+          if (targetEv) {{
+            eventSelect.value = targetEv.event_id;
+            if (!activeMode || selectEventId || (activeMode.type === "event" && (!preserveSelection || activeMode.event.event_id === targetEv.event_id))) {{
+              loadEventIntoStudio(targetEv);
+            }}
+          }}
+        }} catch (_err) {{}}
       }}
 
       async function refreshHealth() {{
@@ -512,7 +1195,7 @@ def _render_web_ui_html() -> str:
         if (!Array.isArray(jobs) || jobs.length === 0) {{
           const empty = document.createElement("div");
           empty.className = "empty";
-          empty.textContent = "No captures yet. Tap Capture Live-Cam Now above.";
+          empty.textContent = "No captures yet. Tap Capture Live-Cam Now above or sync an event from Pixel 11 Pro.";
           jobsListEl.appendChild(empty);
           return;
         }}
@@ -533,9 +1216,24 @@ def _render_web_ui_html() -> str:
           badges.className = "badges";
           badges.appendChild(makeBadge(String(job.status || "unknown"), String(job.status || "")));
           badges.appendChild(makeBadge("cam:" + String(job.camera || "all")));
+          if (job.event_id) {{
+            badges.appendChild(makeBadge("event:" + String(job.event_id)));
+          }}
+          if (job.has_sei) {{
+            badges.appendChild(makeBadge("0x424242 SEI", "uploaded"));
+          }}
           if (typeof job.duration_seconds === "number") {{
             badges.appendChild(makeBadge(job.duration_seconds.toFixed(1) + "s"));
           }}
+          const trimBtn = document.createElement("button");
+          trimBtn.type = "button";
+          trimBtn.className = "sec-btn";
+          trimBtn.style.padding = "2px 8px";
+          trimBtn.style.fontSize = "0.75rem";
+          trimBtn.textContent = "Open in Trimmer";
+          trimBtn.addEventListener("click", () => loadJobIntoStudio(job));
+          badges.appendChild(trimBtn);
+
           top.appendChild(badges);
           card.appendChild(top);
 
@@ -637,11 +1335,11 @@ def _render_web_ui_html() -> str:
           setStatus("Retry request error: " + String(err), "err");
         }} finally {{
           retryBtn.disabled = false;
-          await Promise.all([refreshHealth(), refreshJobs()]);
+          await Promise.all([refreshHealth(), refreshJobs(), refreshEvents(true)]);
         }}
       }});
 
-      Promise.all([refreshHealth(), refreshReadiness(), refreshJobs()]);
+      Promise.all([refreshHealth(), refreshReadiness(), refreshEvents(false), refreshJobs()]);
     }})();
   </script>
 </body>
@@ -650,7 +1348,7 @@ def _render_web_ui_html() -> str:
 
 
 class _PayloadTooLargeError(Exception):
-    """Raised when an HTTP request body exceeds MAX_POST_BODY_BYTES."""
+    """Raised when an HTTP request body exceeds MAX_POST_BODY_BYTES or MAX_INGEST_BYTES."""
 
 
 class _BadRequestError(Exception):
@@ -817,10 +1515,8 @@ class _LivecamRequestHandler(BaseHTTPRequestHandler):
         )
         return False
 
-    def _read_chunked_body(self) -> bytes:
-        chunks: list[bytes] = []
+    def _stream_chunked_to_sink(self, sink: Any, max_bytes: int) -> int:
         total_bytes = 0
-
         while True:
             header_line = self.rfile.readline(4096)
             if not header_line:
@@ -859,17 +1555,20 @@ class _LivecamRequestHandler(BaseHTTPRequestHandler):
                         break
                 break
 
-            if total_bytes + chunk_size > MAX_POST_BODY_BYTES:
+            if total_bytes + chunk_size > max_bytes:
                 raise _PayloadTooLargeError("Request body too large")
 
-            chunk_data = self.rfile.read(chunk_size)
-            if len(chunk_data) != chunk_size:
-                raise _BadRequestError(
-                    "Unexpected EOF reading chunked data",
-                    close_connection=True,
-                )
-            chunks.append(chunk_data)
-            total_bytes += chunk_size
+            remaining = chunk_size
+            while remaining > 0:
+                part = self.rfile.read(min(INGEST_STREAM_CHUNK_BYTES, remaining))
+                if not part:
+                    raise _BadRequestError(
+                        "Unexpected EOF reading chunked data",
+                        close_connection=True,
+                    )
+                sink.write(part)
+                remaining -= len(part)
+                total_bytes += len(part)
 
             crlf = self.rfile.readline(4)
             if crlf not in (b"\r\n", b"\n"):
@@ -878,6 +1577,17 @@ class _LivecamRequestHandler(BaseHTTPRequestHandler):
                     close_connection=True,
                 )
 
+        return total_bytes
+
+    def _read_chunked_body(self) -> bytes:
+        chunks: list[bytes] = []
+
+        class _MemSink:
+            def write(self, data: bytes) -> int:
+                chunks.append(data)
+                return len(data)
+
+        self._stream_chunked_to_sink(_MemSink(), MAX_POST_BODY_BYTES)
         return b"".join(chunks)
 
     def _read_json_body(self) -> dict[str, Any]:
@@ -1003,6 +1713,52 @@ class _LivecamRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/events":
+            query = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+            limit = 50
+            if "limit" in query and query["limit"]:
+                try:
+                    limit = int(query["limit"][0])
+                except ValueError:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": f"Invalid limit parameter: {query['limit'][0]!r}"},
+                        head_only=head_only,
+                    )
+                    return
+                if limit < 1 or limit > 200:
+                    self._send_json(
+                        HTTPStatus.BAD_REQUEST,
+                        {"error": "limit must be between 1 and 200"},
+                        head_only=head_only,
+                    )
+                    return
+            events = list_events_payload(self.server.pipeline, limit=limit)
+            self._send_json(HTTPStatus.OK, {"events": events}, head_only=head_only)
+            return
+
+        if path.startswith("/events/"):
+            rest = path[len("/events/"):].strip("/")
+            parts = [urllib.parse.unquote(p) for p in rest.split("/") if p]
+            if len(parts) == 1:
+                try:
+                    ev_payload = get_event_payload(self.server.pipeline, parts[0])
+                except ConfigError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, head_only=head_only)
+                    return
+                if ev_payload is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Event not found"}, head_only=head_only)
+                    return
+                self._send_json(HTTPStatus.OK, {"event": ev_payload}, head_only=head_only)
+                return
+            if len(parts) == 2 and parts[1] == "fcpxml":
+                if not self._check_media_auth(parsed.query, head_only=head_only):
+                    return
+                self._handle_event_fcpxml(parts[0], head_only=head_only)
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"}, head_only=head_only)
+            return
+
         if path == "/jobs":
             query = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
             status_filter: str | None = None
@@ -1056,6 +1812,17 @@ class _LivecamRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"job": job.to_dict()}, head_only=head_only)
             return
 
+        if path.startswith("/fcpxml/"):
+            if not self._check_media_auth(parsed.query, head_only=head_only):
+                return
+            raw_job_id = path[len("/fcpxml/"):]
+            job_id = urllib.parse.unquote(raw_job_id).strip("/")
+            if not job_id or "/" in job_id:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Job not found"}, head_only=head_only)
+                return
+            self._handle_job_fcpxml(job_id, head_only=head_only)
+            return
+
         if path.startswith("/media/"):
             if not self._check_media_auth(parsed.query, head_only=head_only):
                 return
@@ -1069,6 +1836,73 @@ class _LivecamRequestHandler(BaseHTTPRequestHandler):
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"}, head_only=head_only)
 
+    def _is_in_allowed_roots(self, target_path: Path) -> bool:
+        recordings_root = Path(self.server.config.general.recordings_dir).expanduser().resolve()
+        state_root = Path(self.server.config.general.state_dir).expanduser().resolve()
+        return target_path.is_relative_to(recordings_root) or target_path.is_relative_to(state_root)
+
+    def _handle_event_fcpxml(self, raw_event_id: str, *, head_only: bool) -> None:
+        try:
+            event_id = validate_event_id(raw_event_id)
+        except ConfigError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, head_only=head_only)
+            return
+
+        jobs = self.server.pipeline.queue.list_event_jobs(event_id)
+        if not jobs:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Event not found"}, head_only=head_only)
+            return
+
+        rec_root = Path(self.server.config.general.recordings_dir).expanduser().resolve()
+        fcpxml_path = (rec_root / event_id / f"{event_id}.fcpxml").resolve()
+        if not fcpxml_path.is_file():
+            refreshed = refresh_event_multicam_fcpxml(self.server.pipeline, event_id)
+            if refreshed is not None:
+                fcpxml_path = refreshed.resolve()
+        if not self._is_in_allowed_roots(fcpxml_path) or not fcpxml_path.is_file():
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "FCPXML not found"}, head_only=head_only)
+            return
+
+        content = fcpxml_path.read_bytes()
+        self._send_bytes(
+            HTTPStatus.OK,
+            "application/xml; charset=utf-8",
+            content,
+            extra_headers={
+                "Content-Disposition": f'attachment; filename="{event_id}.fcpxml"',
+                "X-Content-Type-Options": "nosniff",
+            },
+            head_only=head_only,
+        )
+
+    def _handle_job_fcpxml(self, job_id: str, *, head_only: bool) -> None:
+        job = self.server.pipeline.queue.get_job(job_id)
+        if job is None or not job.fcpxml_path:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "FCPXML not found"}, head_only=head_only)
+            return
+        try:
+            fcpxml_path = Path(job.fcpxml_path).resolve()
+        except OSError:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden"}, head_only=head_only)
+            return
+        if fcpxml_path.suffix.lower() != ".fcpxml" or not self._is_in_allowed_roots(fcpxml_path):
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden"}, head_only=head_only)
+            return
+        if not fcpxml_path.is_file():
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "FCPXML not found"}, head_only=head_only)
+            return
+        content = fcpxml_path.read_bytes()
+        self._send_bytes(
+            HTTPStatus.OK,
+            "application/xml; charset=utf-8",
+            content,
+            extra_headers={
+                "Content-Disposition": f'attachment; filename="{fcpxml_path.name}"',
+                "X-Content-Type-Options": "nosniff",
+            },
+            head_only=head_only,
+        )
+
     def _handle_media(self, job_id: str, *, head_only: bool) -> None:
         job = self.server.pipeline.queue.get_job(job_id)
         if job is None:
@@ -1079,16 +1913,13 @@ class _LivecamRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden"}, head_only=head_only)
             return
 
-        recordings_root = Path(self.server.config.general.recordings_dir).expanduser().resolve()
-        state_root = Path(self.server.config.general.state_dir).expanduser().resolve()
         try:
             media_path = Path(job.local_path).resolve()
         except OSError:
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden"}, head_only=head_only)
             return
 
-        in_allowed_root = media_path.is_relative_to(recordings_root) or media_path.is_relative_to(state_root)
-        if media_path.suffix.lower() != ".mp4" or not in_allowed_root:
+        if media_path.suffix.lower() != ".mp4" or not self._is_in_allowed_roots(media_path):
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "Forbidden"}, head_only=head_only)
             return
 
@@ -1158,11 +1989,176 @@ class _LivecamRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             logger.debug("Client disconnected while streaming %s", media_path.name)
 
+    def do_PUT(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+
+        if not path.startswith("/ingest/"):
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"}, close_connection=True)
+            return
+
+        if not self._check_auth():
+            return
+
+        rest = path[len("/ingest/"):].strip("/")
+        segments = [urllib.parse.unquote(s) for s in rest.split("/") if s]
+        if len(segments) != 2:
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": "Expected PUT /ingest/<event_id>/<filename>"},
+                close_connection=True,
+            )
+            return
+
+        raw_event_id, raw_filename = segments[0], segments[1]
+        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+        expected_sha256 = self.headers.get("X-SHA256") or (
+            query["sha256"][0] if "sha256" in query and query["sha256"] else None
+        )
+        camera_hint = query["camera"][0] if "camera" in query and query["camera"] else None
+        note = query["note"][0] if "note" in query and query["note"] else None
+        no_upload = (
+            query["no_upload"][0].lower() in ("1", "true", "yes")
+            if "no_upload" in query and query["no_upload"]
+            else False
+        )
+
+        transfer_encoding = self.headers.get("Transfer-Encoding")
+        is_chunked = False
+        content_length = 0
+        if transfer_encoding is not None and transfer_encoding.strip():
+            if transfer_encoding.strip().lower() != "chunked":
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": f"Unsupported Transfer-Encoding: {transfer_encoding.strip()!r}"},
+                    close_connection=True,
+                )
+                return
+            is_chunked = True
+        else:
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None or raw_len.strip() == "":
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "Missing Content-Length or Transfer-Encoding: chunked on PUT /ingest"},
+                    close_connection=True,
+                )
+                return
+            try:
+                content_length = int(raw_len.strip())
+            except ValueError:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "Invalid Content-Length header"},
+                    close_connection=True,
+                )
+                return
+            if content_length <= 0:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "PUT /ingest body must not be empty"},
+                    close_connection=True,
+                )
+                return
+            if content_length > MAX_INGEST_BYTES:
+                self._send_json(
+                    HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    {"error": f"PUT /ingest exceeds {MAX_INGEST_BYTES} byte limit"},
+                    close_connection=True,
+                )
+                return
+
+        body_consumed = False
+
+        def _body_reader(sink: Any) -> int:
+            nonlocal body_consumed
+            if is_chunked:
+                total = self._stream_chunked_to_sink(sink, MAX_INGEST_BYTES)
+                body_consumed = True
+                return total
+
+            remaining = content_length
+            total = 0
+            while remaining > 0:
+                chunk = self.rfile.read(min(INGEST_STREAM_CHUNK_BYTES, remaining))
+                if not chunk:
+                    raise _BadRequestError(
+                        "Incomplete PUT /ingest request body",
+                        close_connection=True,
+                    )
+                sink.write(chunk)
+                remaining -= len(chunk)
+                total += len(chunk)
+            body_consumed = True
+            return total
+
+        try:
+            outcome = ingest_event_stream(
+                pipeline=self.server.pipeline,
+                event_id=raw_event_id,
+                filename=raw_filename,
+                stream_writer=_body_reader,
+                expected_sha256=expected_sha256,
+                source_detail=f"http:put:{self.client_address[0]}",
+                camera_hint=camera_hint,
+                note=note,
+                no_upload=no_upload,
+            )
+        except (IngestTooLargeError, _PayloadTooLargeError) as exc:
+            self._send_json(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                {"error": str(exc)},
+                close_connection=True,
+            )
+            return
+        except (_BadRequestError, ConfigError, IngestError, MediaValidationError) as exc:
+            close_conn = not body_consumed or (
+                isinstance(exc, _BadRequestError) and exc.close_connection
+            )
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"error": str(exc)},
+                close_connection=close_conn,
+            )
+            return
+        except Exception as exc:
+            logger.exception("Unexpected error during PUT /ingest/%s/%s", raw_event_id, raw_filename)
+            self._send_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"error": str(exc)},
+                close_connection=not body_consumed,
+            )
+            return
+
+        if outcome.deduplicated:
+            status_code = HTTPStatus.OK
+        elif outcome.kind == "metadata" or no_upload or (outcome.job and outcome.job.status == "uploaded"):
+            status_code = HTTPStatus.CREATED
+        else:
+            status_code = HTTPStatus.ACCEPTED
+
+        self._send_json(status_code, outcome.to_dict())
+
     def do_POST(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
 
-        if path not in ("/trigger", "/retry"):
+        is_trigger = path == "/trigger"
+        is_retry = path == "/retry"
+        is_ingest_scan = path == "/ingest/scan"
+        event_trim_id: str | None = None
+        job_trim_id: str | None = None
+
+        if path.startswith("/events/") and path.endswith("/trim"):
+            mid = path[len("/events/") : -len("/trim")].strip("/")
+            if mid and "/" not in mid:
+                event_trim_id = urllib.parse.unquote(mid)
+        elif path.startswith("/jobs/") and path.endswith("/trim"):
+            mid = path[len("/jobs/") : -len("/trim")].strip("/")
+            if mid and "/" not in mid:
+                job_trim_id = urllib.parse.unquote(mid)
+
+        if not (is_trigger or is_retry or is_ingest_scan or event_trim_id or job_trim_id):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
             return
 
@@ -1180,7 +2176,7 @@ class _LivecamRequestHandler(BaseHTTPRequestHandler):
             return
         except _BadRequestError as exc:
             payload: dict[str, Any] = {"error": str(exc)}
-            if path == "/trigger":
+            if is_trigger:
                 payload["capture_ok"] = False
                 payload["upload_ok"] = False
             self._send_json(
@@ -1190,10 +2186,120 @@ class _LivecamRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if path == "/trigger":
+        if is_trigger:
             self._handle_trigger(body)
-        elif path == "/retry":
+        elif is_retry:
             self._handle_retry(body)
+        elif is_ingest_scan:
+            self._handle_ingest_scan(body)
+        elif event_trim_id is not None:
+            self._handle_event_trim(event_trim_id, body)
+        elif job_trim_id is not None:
+            self._handle_job_trim(job_trim_id, body)
+
+    def _extract_trim_params(
+        self, body: dict[str, Any]
+    ) -> tuple[float, float, str | None, bool]:
+        raw_start = body.get("start_seconds", body.get("in_seconds"))
+        raw_end = body.get("end_seconds", body.get("out_seconds"))
+        if raw_start is None or raw_end is None:
+            raise ConfigError("Both 'start_seconds' and 'end_seconds' are required")
+        if isinstance(raw_start, bool) or not isinstance(raw_start, (int, float)):
+            raise ConfigError("'start_seconds' must be a number")
+        if isinstance(raw_end, bool) or not isinstance(raw_end, (int, float)):
+            raise ConfigError("'end_seconds' must be a number")
+
+        note: str | None = None
+        if "note" in body and body["note"] is not None:
+            if not isinstance(body["note"], str):
+                raise ConfigError("'note' must be a string")
+            note = body["note"]
+
+        no_upload = False
+        if "no_upload" in body and body["no_upload"] is not None:
+            if not isinstance(body["no_upload"], bool):
+                raise ConfigError("'no_upload' must be a boolean")
+            no_upload = body["no_upload"]
+
+        return float(raw_start), float(raw_end), note, no_upload
+
+    def _handle_ingest_scan(self, body: dict[str, Any]) -> None:
+        keep_inbox: bool | None = None
+        if "keep_inbox" in body and body["keep_inbox"] is not None:
+            if not isinstance(body["keep_inbox"], bool):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "'keep_inbox' must be a boolean"})
+                return
+            keep_inbox = body["keep_inbox"]
+
+        no_upload = False
+        if "no_upload" in body and body["no_upload"] is not None:
+            if not isinstance(body["no_upload"], bool):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "'no_upload' must be a boolean"})
+                return
+            no_upload = body["no_upload"]
+
+        summary = scan_inbox(self.server.pipeline, keep_inbox=keep_inbox, no_upload=no_upload)
+        self._send_json(HTTPStatus.OK, summary.to_dict())
+
+    def _handle_event_trim(self, event_id: str, body: dict[str, Any]) -> None:
+        try:
+            start_sec, end_sec, note, no_upload = self._extract_trim_params(body)
+            cameras: list[str] | None = None
+            if "cameras" in body and body["cameras"] is not None:
+                raw_cams = body["cameras"]
+                if not isinstance(raw_cams, list) or not all(isinstance(c, str) for c in raw_cams):
+                    raise ConfigError("'cameras' must be a list of camera angle strings")
+                cameras = raw_cams
+
+            result = trim_event_bundle(
+                self.server.pipeline,
+                event_id=event_id,
+                start_seconds=start_sec,
+                end_seconds=end_sec,
+                cameras=cameras,
+                note=note,
+                no_upload=no_upload,
+            )
+        except QueueError as exc:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+            return
+        except ConfigError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+        except (CaptureError, MediaValidationError, Exception) as exc:
+            logger.exception("Event trim failed for %s", event_id)
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+            return
+
+        all_uploaded = no_upload or all(j.get("status") == "uploaded" for j in result.get("jobs", []))
+        status_code = HTTPStatus.CREATED if all_uploaded else HTTPStatus.ACCEPTED
+        self._send_json(status_code, result)
+
+    def _handle_job_trim(self, job_id: str, body: dict[str, Any]) -> None:
+        try:
+            start_sec, end_sec, note, no_upload = self._extract_trim_params(body)
+            result = trim_single_job(
+                self.server.pipeline,
+                job_id=job_id,
+                start_seconds=start_sec,
+                end_seconds=end_sec,
+                note=note,
+                no_upload=no_upload,
+            )
+        except QueueError as exc:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+            return
+        except ConfigError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+        except (CaptureError, MediaValidationError, Exception) as exc:
+            logger.exception("Job trim failed for %s", job_id)
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+            return
+
+        uploaded_ok = no_upload or result["job"].get("status") == "uploaded"
+        status_code = HTTPStatus.CREATED if uploaded_ok else HTTPStatus.ACCEPTED
+        self._send_json(status_code, result)
 
     def _handle_trigger(self, body: dict[str, Any]) -> None:
         duration: int | None = None
@@ -1359,7 +2465,7 @@ class _LivecamRequestHandler(BaseHTTPRequestHandler):
 
 
 class LivecamHTTPServer(ThreadingHTTPServer):
-    """Threaded HTTP trigger server with startup recovery and periodic background retry."""
+    """Threaded HTTP trigger, ingest, and 6-Camera Studio server."""
 
     daemon_threads = True
     allow_reuse_address = True
@@ -1425,10 +2531,18 @@ class LivecamHTTPServer(ThreadingHTTPServer):
         except Exception:
             logger.exception("Prerequisite reminder check failed")
 
+    def _run_inbox_scan_safe(self) -> None:
+        try:
+            scan_inbox(self.pipeline)
+        except Exception:
+            logger.exception("Periodic inbox scan failed")
+
     def _retry_loop(self) -> None:
         interval = float(self.config.server.retry_interval_seconds)
+        self._run_inbox_scan_safe()
         self._run_prereq_check_safe()
         while not self._stop_event.wait(interval):
+            self._run_inbox_scan_safe()
             try:
                 self.pipeline.retry_pending()
             except Exception:

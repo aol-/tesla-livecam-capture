@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import sqlite3
 import threading
 import uuid
@@ -13,6 +14,7 @@ from pathlib import Path
 
 from tesla_livecam.errors import QueueError
 from tesla_livecam.models import (
+    TESLA_USB_CAMERAS,
     VALID_JOB_STATUSES,
     CaptureResult,
     JobRecord,
@@ -87,10 +89,17 @@ CREATE TABLE IF NOT EXISTS jobs (
     uploaded_at TEXT,
     note TEXT,
     camera TEXT NOT NULL DEFAULT 'all',
-    fcpxml_path TEXT
+    fcpxml_path TEXT,
+    event_id TEXT,
+    has_sei INTEGER NOT NULL DEFAULT 0,
+    sei_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status_retry ON jobs(status, next_retry_at);
 """
+
+_CAMERA_SORT_RANK: dict[str, int] = {
+    cam: idx for idx, cam in enumerate(TESLA_USB_CAMERAS)
+}
 
 
 def _coerce_utc(now: datetime | None) -> datetime:
@@ -136,6 +145,21 @@ class JobQueue:
                     conn.execute(
                         "ALTER TABLE jobs ADD COLUMN fcpxml_path TEXT"
                     )
+                if "event_id" not in existing_cols:
+                    conn.execute(
+                        "ALTER TABLE jobs ADD COLUMN event_id TEXT"
+                    )
+                if "has_sei" not in existing_cols:
+                    conn.execute(
+                        "ALTER TABLE jobs ADD COLUMN has_sei INTEGER NOT NULL DEFAULT 0"
+                    )
+                if "sei_json" not in existing_cols:
+                    conn.execute(
+                        "ALTER TABLE jobs ADD COLUMN sei_json TEXT"
+                    )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_jobs_event_id ON jobs(event_id);"
+                )
         except sqlite3.Error as exc:
             if self._conn is not None:
                 try:
@@ -197,6 +221,13 @@ class JobQueue:
 
         camera = capture_result.camera or "all"
         fcpxml_path = str(capture_result.fcpxml_path) if capture_result.fcpxml_path else None
+        event_id = capture_result.event_id
+        has_sei = 1 if capture_result.has_sei else 0
+        sei_json = (
+            json.dumps(capture_result.sei_summary)
+            if capture_result.sei_summary is not None
+            else None
+        )
 
         with self._begin_immediate() as conn:
             conn.execute(
@@ -207,14 +238,14 @@ class JobQueue:
                     duration_seconds, width, height, codec, fps, nb_frames,
                     status, backend, attempt_count, max_attempts,
                     next_retry_at, last_error, remote_id, remote_uri, uploaded_at, note,
-                    camera, fcpxml_path
+                    camera, fcpxml_path, event_id, has_sei, sei_json
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?,
                     ?, ?, 0, ?,
                     NULL, NULL, NULL, NULL, NULL, ?,
-                    ?, ?
+                    ?, ?, ?, ?, ?
                 )
                 """,
                 (
@@ -241,6 +272,9 @@ class JobQueue:
                     capture_result.note,
                     camera,
                     fcpxml_path,
+                    event_id,
+                    has_sei,
+                    sei_json,
                 ),
             )
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
@@ -280,6 +314,89 @@ class JobQueue:
             except sqlite3.Error as exc:
                 raise QueueError(f"Failed to list jobs: {exc}") from exc
             return [JobRecord.from_row(row) for row in rows]
+
+    def find_ingested_job(
+        self,
+        event_id: str,
+        filename: str,
+        sha256: str,
+    ) -> JobRecord | None:
+        """Find an existing job matching `(event_id, filename, sha256)` for idempotent deduplication."""
+        with self._lock:
+            self._ensure_open()
+            try:
+                row = self._conn.execute(
+                    """
+                    SELECT * FROM jobs
+                    WHERE event_id = ? AND filename = ? AND sha256 = ?
+                    ORDER BY rowid DESC
+                    LIMIT 1
+                    """,
+                    (event_id, filename, sha256),
+                ).fetchone()
+            except sqlite3.Error as exc:
+                raise QueueError(
+                    f"Failed querying deduplicated job for {event_id}/{filename}: {exc}"
+                ) from exc
+            return JobRecord.from_row(row) if row is not None else None
+
+    def list_event_jobs(self, event_id: str) -> list[JobRecord]:
+        """Return all jobs for `event_id` ordered in canonical 6-camera (`front`-first) order."""
+        with self._lock:
+            self._ensure_open()
+            try:
+                rows = self._conn.execute(
+                    "SELECT * FROM jobs WHERE event_id = ? ORDER BY rowid DESC",
+                    (event_id,),
+                ).fetchall()
+            except sqlite3.Error as exc:
+                raise QueueError(f"Failed listing jobs for event {event_id}: {exc}") from exc
+
+        jobs = [JobRecord.from_row(r) for r in rows]
+        jobs.sort(key=lambda j: (_CAMERA_SORT_RANK.get(j.camera, 99), j.camera, j.filename))
+        return jobs
+
+    def list_events_grouped(self, limit: int = 50) -> list[tuple[str, list[JobRecord]]]:
+        """Return up to `limit` non-null `event_id` bundles ordered newest event first."""
+        if limit < 1:
+            return []
+        with self._lock:
+            self._ensure_open()
+            try:
+                ev_rows = self._conn.execute(
+                    """
+                    SELECT event_id
+                    FROM jobs
+                    WHERE event_id IS NOT NULL AND TRIM(event_id) != ''
+                    GROUP BY event_id
+                    ORDER BY MAX(created_at) DESC, MAX(rowid) DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+                event_ids = [str(r["event_id"]) for r in ev_rows]
+                if not event_ids:
+                    return []
+                placeholders = ", ".join("?" for _ in event_ids)
+                job_rows = self._conn.execute(
+                    f"SELECT * FROM jobs WHERE event_id IN ({placeholders}) ORDER BY rowid DESC",
+                    tuple(event_ids),
+                ).fetchall()
+            except sqlite3.Error as exc:
+                raise QueueError(f"Failed listing grouped events: {exc}") from exc
+
+        by_event: dict[str, list[JobRecord]] = {eid: [] for eid in event_ids}
+        for r in job_rows:
+            rec = JobRecord.from_row(r)
+            if rec.event_id in by_event:
+                by_event[rec.event_id].append(rec)
+
+        result: list[tuple[str, list[JobRecord]]] = []
+        for eid in event_ids:
+            items = by_event[eid]
+            items.sort(key=lambda j: (_CAMERA_SORT_RANK.get(j.camera, 99), j.camera, j.filename))
+            result.append((eid, items))
+        return result
 
     def counts_by_status(self) -> dict[str, int]:
         """Return a mapping of every valid JobStatus to its current row count."""

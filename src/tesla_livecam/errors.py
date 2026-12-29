@@ -21,6 +21,14 @@ class MediaValidationError(TeslaLivecamError):
     """Media validation error (ffprobe failure, empty file, missing video stream, zero duration/frames)."""
 
 
+class MP4FormatError(MediaValidationError):
+    """Malformed, truncated, or unsupported ISO-BMFF / MP4 box or sample table."""
+
+
+class IngestError(TeslaLivecamError):
+    """Clip ingest, checksum mismatch, or inbox validation error."""
+
+
 class QueueError(TeslaLivecamError):
     """SQLite queue persistence or state transition error."""
 

@@ -1,0 +1,19 @@
+[Unit]
+Description=Tesla 2026 Model Y Lossless Last-30s 6-Camera USB Extractor & Pixel 11 Pro Pusher
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PYTHONPATH=/opt/tesla-livecam/src
+Environment=TESLA_LIVECAM_CLIP30_USB_ROOT=/mnt/teslacam
+Environment=TESLA_LIVECAM_CLIP30_OUT_DIR=/var/lib/tesla-livecam/outbox
+Environment=TESLA_LIVECAM_STATE_DIR=/var/lib/tesla-livecam/state
+EnvironmentFile=-/etc/default/tesla-clip30
+ExecStart=/usr/bin/python3 -m tesla_livecam.cli clip30 --watch --poll-interval 2 --settle-ms 250
+Restart=on-failure
+RestartSec=3
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

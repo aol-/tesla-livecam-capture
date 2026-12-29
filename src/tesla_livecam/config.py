@@ -48,10 +48,12 @@ class GeneralConfig:
     vehicle: str = "2026 Model Y"
     vehicle_slug: str = "model-y"
     recordings_dir: Path = field(default_factory=lambda: expand_path("~/Videos/tesla-livecam"))
+    inbox_dir: Path = field(default_factory=lambda: expand_path("~/Videos/tesla-livecam-inbox"))
     state_dir: Path = field(default_factory=lambda: expand_path("~/.local/share/tesla-livecam"))
     notify: bool = True
     webhook_url: str = ""
     delete_local_after_upload: bool = False
+    delete_inbox_after_ingest: bool = True
     log_level: str = "INFO"
 
 
@@ -174,6 +176,24 @@ class ServerConfig:
 
 
 @dataclass(slots=True)
+class Clip30Config:
+    """Zero-dependency USB last-~30s multi-camera extractor & phone push settings."""
+
+    usb_root: str = ""
+    out_dir: Path = field(default_factory=lambda: expand_path("~/Videos/tesla-clip30-outbox"))
+    clip_seconds: int = 30
+    post_pad_seconds: int = 5
+    poll_interval_seconds: int = 2
+    settle_ms: int = 250
+    push_url: str = ""
+    push_token: str = ""
+    gateway_port: int = 0
+    gateway_iface: str = ""
+    push_command_argv: list[str] = field(default_factory=list)
+    push_timeout_seconds: int = 120
+
+
+@dataclass(slots=True)
 class AppConfig:
     """Top-level application configuration."""
 
@@ -181,6 +201,7 @@ class AppConfig:
     capture: CaptureConfig = field(default_factory=CaptureConfig)
     storage: StorageConfig = field(default_factory=StorageConfig)
     server: ServerConfig = field(default_factory=ServerConfig)
+    clip30: Clip30Config = field(default_factory=Clip30Config)
     config_file_path: Path | None = None
     config_file_exists: bool = False
 
@@ -271,6 +292,8 @@ def validate_config(config: AppConfig) -> None:
         )
     if not str(config.general.recordings_dir).strip():
         raise ConfigError("general.recordings_dir must not be empty")
+    if not str(config.general.inbox_dir).strip():
+        raise ConfigError("general.inbox_dir must not be empty")
     if not str(config.general.state_dir).strip():
         raise ConfigError("general.state_dir must not be empty")
     webhook_url = config.general.webhook_url.strip()
@@ -350,6 +373,27 @@ def validate_config(config: AppConfig) -> None:
     if isinstance(config.server.retry_interval_seconds, bool) or config.server.retry_interval_seconds < 0:
         raise ConfigError("server.retry_interval_seconds must be >= 0")
 
+    if isinstance(config.clip30.clip_seconds, bool) or config.clip30.clip_seconds <= 0:
+        raise ConfigError("clip30.clip_seconds must be > 0")
+    if isinstance(config.clip30.post_pad_seconds, bool) or config.clip30.post_pad_seconds < 0:
+        raise ConfigError("clip30.post_pad_seconds must be >= 0")
+    if isinstance(config.clip30.poll_interval_seconds, bool) or config.clip30.poll_interval_seconds < 1:
+        raise ConfigError("clip30.poll_interval_seconds must be >= 1")
+    if isinstance(config.clip30.settle_ms, bool) or config.clip30.settle_ms < 0:
+        raise ConfigError("clip30.settle_ms must be >= 0")
+    if isinstance(config.clip30.gateway_port, bool) or not (0 <= config.clip30.gateway_port <= 65535):
+        raise ConfigError("clip30.gateway_port must be between 0 and 65535")
+    if isinstance(config.clip30.push_timeout_seconds, bool) or config.clip30.push_timeout_seconds <= 0:
+        raise ConfigError("clip30.push_timeout_seconds must be > 0")
+    push_url = config.clip30.push_url.strip()
+    if push_url:
+        probe_url = push_url.replace("{gateway_ip}", "192.168.43.1")
+        parsed_push = urllib.parse.urlsplit(probe_url)
+        if parsed_push.scheme.lower() not in ("http", "https") or not parsed_push.netloc:
+            raise ConfigError(
+                f"clip30.push_url must be a valid http:// or https:// URL template (got {config.clip30.push_url!r})"
+            )
+
 
 def load_config(config_path: str | Path | None = None) -> AppConfig:
     """Load configuration from TOML file (if present), apply env overrides, and validate."""
@@ -400,12 +444,16 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     storage_command_tbl = _expect_table(storage_tbl, "command", "storage")
 
     server_tbl = _expect_table(raw_data, "server")
+    clip30_tbl = _expect_table(raw_data, "clip30")
 
     general = GeneralConfig(
         vehicle=_expect_str(general_tbl, "vehicle", "2026 Model Y", "general"),
         vehicle_slug=_expect_str(general_tbl, "vehicle_slug", "model-y", "general"),
         recordings_dir=expand_path(
             _expect_str(general_tbl, "recordings_dir", "~/Videos/tesla-livecam", "general")
+        ),
+        inbox_dir=expand_path(
+            _expect_str(general_tbl, "inbox_dir", "~/Videos/tesla-livecam-inbox", "general")
         ),
         state_dir=expand_path(
             _expect_str(general_tbl, "state_dir", "~/.local/share/tesla-livecam", "general")
@@ -414,6 +462,9 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         webhook_url=_expect_str(general_tbl, "webhook_url", "", "general"),
         delete_local_after_upload=_expect_bool(
             general_tbl, "delete_local_after_upload", False, "general"
+        ),
+        delete_inbox_after_ingest=_expect_bool(
+            general_tbl, "delete_inbox_after_ingest", True, "general"
         ),
         log_level=_expect_str(general_tbl, "log_level", "INFO", "general"),
     )
@@ -510,9 +561,28 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         retry_interval_seconds=_expect_int(server_tbl, "retry_interval_seconds", 60, "server"),
     )
 
+    clip30 = Clip30Config(
+        usb_root=_expand_str_path(_expect_str(clip30_tbl, "usb_root", "", "clip30")),
+        out_dir=expand_path(
+            _expect_str(clip30_tbl, "out_dir", "~/Videos/tesla-clip30-outbox", "clip30")
+        ),
+        clip_seconds=_expect_int(clip30_tbl, "clip_seconds", 30, "clip30"),
+        post_pad_seconds=_expect_int(clip30_tbl, "post_pad_seconds", 5, "clip30"),
+        poll_interval_seconds=_expect_int(clip30_tbl, "poll_interval_seconds", 2, "clip30"),
+        settle_ms=_expect_int(clip30_tbl, "settle_ms", 250, "clip30"),
+        push_url=_expect_str(clip30_tbl, "push_url", "", "clip30"),
+        push_token=_expect_str(clip30_tbl, "push_token", "", "clip30"),
+        gateway_port=_expect_int(clip30_tbl, "gateway_port", 0, "clip30"),
+        gateway_iface=_expect_str(clip30_tbl, "gateway_iface", "", "clip30"),
+        push_command_argv=_expect_str_list(clip30_tbl, "push_command_argv", [], "clip30"),
+        push_timeout_seconds=_expect_int(clip30_tbl, "push_timeout_seconds", 120, "clip30"),
+    )
+
     # Apply environment variable overrides after TOML loading.
     if val := os.environ.get("TESLA_LIVECAM_RECORDINGS_DIR", "").strip():
         general.recordings_dir = expand_path(val)
+    if val := os.environ.get("TESLA_LIVECAM_INBOX_DIR", "").strip():
+        general.inbox_dir = expand_path(val)
     if val := os.environ.get("TESLA_LIVECAM_STATE_DIR", "").strip():
         general.state_dir = expand_path(val)
     if val := os.environ.get("TESLA_LIVECAM_WEBHOOK_URL", "").strip():
@@ -539,12 +609,21 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         server.port = _parse_int_env("TESLA_LIVECAM_SERVER_PORT", val)
     if val := os.environ.get("TESLA_LIVECAM_SERVER_TOKEN", "").strip():
         server.auth_token = val
+    if val := os.environ.get("TESLA_LIVECAM_CLIP30_USB_ROOT", "").strip():
+        clip30.usb_root = _expand_str_path(val)
+    if val := os.environ.get("TESLA_LIVECAM_CLIP30_OUT_DIR", "").strip():
+        clip30.out_dir = expand_path(val)
+    if val := os.environ.get("TESLA_LIVECAM_CLIP30_PUSH_URL", "").strip():
+        clip30.push_url = val
+    if val := os.environ.get("TESLA_LIVECAM_CLIP30_PUSH_TOKEN", "").strip():
+        clip30.push_token = val
 
     config = AppConfig(
         general=general,
         capture=capture,
         storage=storage,
         server=server,
+        clip30=clip30,
         config_file_path=selected_path,
         config_file_exists=config_exists,
     )
@@ -582,10 +661,12 @@ def render_default_config(config: AppConfig | None = None) -> str:
 vehicle = "2026 Model Y"
 vehicle_slug = "model-y"
 recordings_dir = "~/Videos/tesla-livecam"
+inbox_dir = "~/Videos/tesla-livecam-inbox"
 state_dir = "~/.local/share/tesla-livecam"
 notify = true
 webhook_url = ""                    # optional Discord/Slack webhook URL for setup reminders & alerts
 delete_local_after_upload = false
+delete_inbox_after_ingest = true
 log_level = "INFO"
 
 [capture]
@@ -651,14 +732,29 @@ timeout_seconds = 300
 [server]
 host = "127.0.0.1"
 port = 8787
-auth_token = ""                     # optional bearer/header token for POST /trigger and POST /retry
+auth_token = ""                     # optional bearer/header token for POST /trigger, PUT /ingest, etc.
 retry_interval_seconds = 60
+
+[clip30]
+usb_root = ""                       # TeslaCam USB mount / glovebox snapshot path
+out_dir = "~/Videos/tesla-clip30-outbox"
+clip_seconds = 30
+post_pad_seconds = 5
+poll_interval_seconds = 2
+settle_ms = 250
+push_url = ""                       # optional e.g. "http://{gateway_ip}:8787/ingest/{event_id}/{filename}"
+push_token = ""
+gateway_port = 0                    # optional hotspot gateway HTTP port when push_url is empty
+gateway_iface = ""                  # optional Wi-Fi interface (e.g. "wlan0") for /proc/net/route lookup
+push_command_argv = []              # optional command argv pushed per extracted event or file
+push_timeout_seconds = 120
 """
 
     g = config.general
     c = config.capture
     s = config.storage
     srv = config.server
+    c30 = config.clip30
 
     return "\n".join(
         [
@@ -666,10 +762,12 @@ retry_interval_seconds = 60
             f"vehicle = {_toml_str(g.vehicle)}",
             f"vehicle_slug = {_toml_str(g.vehicle_slug)}",
             f"recordings_dir = {_toml_str(str(g.recordings_dir))}",
+            f"inbox_dir = {_toml_str(str(g.inbox_dir))}",
             f"state_dir = {_toml_str(str(g.state_dir))}",
             f"notify = {_toml_bool(g.notify)}",
             f"webhook_url = {_toml_str(g.webhook_url)}",
             f"delete_local_after_upload = {_toml_bool(g.delete_local_after_upload)}",
+            f"delete_inbox_after_ingest = {_toml_bool(g.delete_inbox_after_ingest)}",
             f"log_level = {_toml_str(g.log_level)}",
             "",
             "[capture]",
@@ -737,6 +835,20 @@ retry_interval_seconds = 60
             f"port = {srv.port}",
             f"auth_token = {_toml_str(srv.auth_token)}",
             f"retry_interval_seconds = {srv.retry_interval_seconds}",
+            "",
+            "[clip30]",
+            f"usb_root = {_toml_str(c30.usb_root)}",
+            f"out_dir = {_toml_str(str(c30.out_dir))}",
+            f"clip_seconds = {c30.clip_seconds}",
+            f"post_pad_seconds = {c30.post_pad_seconds}",
+            f"poll_interval_seconds = {c30.poll_interval_seconds}",
+            f"settle_ms = {c30.settle_ms}",
+            f"push_url = {_toml_str(c30.push_url)}",
+            f"push_token = {_toml_str(c30.push_token)}",
+            f"gateway_port = {c30.gateway_port}",
+            f"gateway_iface = {_toml_str(c30.gateway_iface)}",
+            f"push_command_argv = {_toml_str_list(c30.push_command_argv)}",
+            f"push_timeout_seconds = {c30.push_timeout_seconds}",
             "",
         ]
     )

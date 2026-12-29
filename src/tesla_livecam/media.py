@@ -16,6 +16,7 @@ from xml.sax.saxutils import quoteattr
 
 from tesla_livecam.errors import AdapterUnavailableError, CaptureError, ConfigError, MediaValidationError
 from tesla_livecam.models import JobRecord, MediaInfo
+from tesla_livecam.mp4_slice import parse_mp4_segment
 
 VEHICLE_SLUG_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _FCPXML_AUDIO_RATE_MAP: dict[int, str] = {
@@ -267,6 +268,34 @@ def probe_media(
     )
 
 
+def probe_media_or_stdlib(
+    path: Path,
+    ffprobe_bin: str = "ffprobe",
+    timeout_seconds: int = 15,
+) -> MediaInfo:
+    """Inspect an MP4 with `ffprobe` when installed, falling back to pure-Python box parsing."""
+    try:
+        return probe_media(path, ffprobe_bin=ffprobe_bin, timeout_seconds=timeout_seconds)
+    except AdapterUnavailableError:
+        target = Path(path)
+        seg = parse_mp4_segment(target)
+        if seg.duration_seconds <= 0.0 or seg.sample_count <= 0:
+            raise MediaValidationError(f"MP4 file has zero duration or frames: {target}") from None
+        codec_name = "h264" if seg.codec == "avc1" else ("hevc" if seg.codec in ("hvc1", "hev1") else seg.codec)
+        return MediaInfo(
+            path=target,
+            size_bytes=seg.file_size,
+            sha256=compute_sha256(target),
+            duration_seconds=round(seg.duration_seconds, 6),
+            width=seg.width,
+            height=seg.height,
+            codec=codec_name,
+            fps=seg.fps,
+            nb_frames=seg.sample_count,
+            has_audio=False,
+        )
+
+
 def normalize_to_faststart(
     raw_path: Path,
     final_path: Path,
@@ -423,6 +452,147 @@ def build_fcpxml(
     return "\n".join(lines)
 
 
+def build_multicam_fcpxml(
+    event_id: str,
+    jobs: list[JobRecord],
+    vehicle: str,
+    event_meta: dict[str, Any] | None = None,
+    note: str | None = None,
+) -> str:
+    """Build a synchronized multi-camera FCPXML v1.10 timeline stacking all camera angles."""
+    if not jobs:
+        raise MediaValidationError(f"Cannot build multicam FCPXML for empty event {event_id}")
+
+    primary = jobs[0]
+    primary_fps = primary.fps if primary.fps > 0 else 30.0
+    p_fps_frac = Fraction(primary_fps).limit_denominator(1001)
+    p_frame_dur = Fraction(p_fps_frac.denominator, p_fps_frac.numerator)
+    p_frame_dur_str = f"{p_frame_dur.numerator}/{p_frame_dur.denominator}s"
+    seq_dur_sec = max((j.duration_seconds for j in jobs), default=primary.duration_seconds)
+    seq_dur_str = _format_fcpxml_duration(seq_dur_sec)
+
+    resources: list[str] = []
+    format_ids: dict[tuple[int, int, str], str] = {}
+    asset_entries: list[tuple[JobRecord, str, str, str]] = []
+
+    next_res_num = 1
+    for job in jobs:
+        j_fps = job.fps if job.fps > 0 else primary_fps
+        j_frac = Fraction(j_fps).limit_denominator(1001)
+        j_fd = Fraction(j_frac.denominator, j_frac.numerator)
+        j_fd_str = f"{j_fd.numerator}/{j_fd.denominator}s"
+        fmt_key = (job.width, job.height, j_fd_str)
+        fmt_id = format_ids.get(fmt_key)
+        if fmt_id is None:
+            fmt_id = f"r{next_res_num}"
+            next_res_num += 1
+            format_ids[fmt_key] = fmt_id
+            resources.append(
+                f'    <format id={quoteattr(fmt_id)} name="FFVideoFormatRateUndefined" '
+                f'frameDuration={quoteattr(j_fd_str)} '
+                f'width={quoteattr(str(job.width))} '
+                f'height={quoteattr(str(job.height))}/>'
+            )
+
+        asset_id = f"r{next_res_num}"
+        next_res_num += 1
+        media_uri = Path(job.local_path).resolve().as_uri()
+        clip_dur_str = _format_fcpxml_duration(job.duration_seconds)
+        stem = Path(job.filename).stem
+        resources.append(
+            f'    <asset id={quoteattr(asset_id)} name={quoteattr(stem)} start="0s" '
+            f'duration={quoteattr(clip_dur_str)} hasVideo="1" hasAudio="0" format={quoteattr(fmt_id)}>'
+        )
+        resources.append(f'      <media-rep kind="original-media" src={quoteattr(media_uri)}/>')
+        resources.append("    </asset>")
+        asset_entries.append((job, fmt_id, asset_id, clip_dur_str))
+
+    primary_job, primary_fmt_id, primary_asset_id, primary_dur_str = asset_entries[0]
+    primary_stem = Path(primary_job.filename).stem
+
+    meta_parts: list[str] = []
+    if event_meta:
+        for k in ("city", "street", "reason", "timestamp"):
+            val = event_meta.get(k)
+            if val:
+                meta_parts.append(f"{k}={val}")
+    if primary_job.has_sei and primary_job.sei_summary:
+        sei = primary_job.sei_summary
+        if sei.get("max_speed_mph") is not None:
+            meta_parts.append(f"max_mph={sei['max_speed_mph']}")
+        if sei.get("gear_states"):
+            meta_parts.append(f"gear={','.join(str(g) for g in sei['gear_states'])}")
+    if note and note.strip():
+        meta_parts.append(note.strip())
+
+    marker_val = f"Event {event_id} ({len(jobs)} cams)"
+    marker_note = "; ".join(meta_parts) if meta_parts else f"Created {primary_job.created_at}"
+
+    connected_clips: list[str] = []
+    for lane_idx, (sec_job, _fmt_id, sec_asset_id, sec_dur_str) in enumerate(
+        asset_entries[1:], start=1
+    ):
+        sec_stem = Path(sec_job.filename).stem
+        connected_clips.append(
+            f'              <asset-clip ref={quoteattr(sec_asset_id)} lane={quoteattr(str(lane_idx))} '
+            f'offset="0s" name={quoteattr(sec_stem)} duration={quoteattr(sec_dur_str)} '
+            f'start="0s" tcFormat="NDF">'
+        )
+        connected_clips.append(
+            f'                <keyword start="0s" duration={quoteattr(sec_dur_str)} '
+            f'value={quoteattr(f"camera:{sec_job.camera}")}/>'
+        )
+        connected_clips.append("              </asset-clip>")
+
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        "<!DOCTYPE fcpxml>",
+        '<fcpxml version="1.10">',
+        "  <resources>",
+        *resources,
+        "  </resources>",
+        "  <library>",
+        f'    <event name={quoteattr(f"Tesla 6-Cam Studio - {vehicle}")}>',
+        f'      <project name={quoteattr(event_id)}>',
+        (
+            f'        <sequence format={quoteattr(primary_fmt_id)} '
+            f'duration={quoteattr(seq_dur_str)} tcStart="0s" tcFormat="NDF">'
+        ),
+        "          <spine>",
+        (
+            f'            <asset-clip ref={quoteattr(primary_asset_id)} offset="0s" '
+            f'name={quoteattr(primary_stem)} duration={quoteattr(primary_dur_str)} '
+            f'start="0s" tcFormat="NDF">'
+        ),
+        (
+            f'              <marker start="0s" duration={quoteattr(p_frame_dur_str)} '
+            f'value={quoteattr(marker_val)} note={quoteattr(marker_note)}/>'
+        ),
+        (
+            f'              <keyword start="0s" duration={quoteattr(primary_dur_str)} '
+            f'value={quoteattr(vehicle)}/>'
+        ),
+        (
+            f'              <keyword start="0s" duration={quoteattr(primary_dur_str)} '
+            f'value={quoteattr(f"event:{event_id}")}/>'
+        ),
+        (
+            f'              <keyword start="0s" duration={quoteattr(primary_dur_str)} '
+            f'value={quoteattr(f"camera:{primary_job.camera}")}/>'
+        ),
+        *connected_clips,
+        "            </asset-clip>",
+        "          </spine>",
+        "        </sequence>",
+        "      </project>",
+        "    </event>",
+        "  </library>",
+        "</fcpxml>",
+        "",
+    ]
+    return "\n".join(lines)
+
+
 def write_fcpxml(fcpxml_path: Path, content: str) -> None:
     """Atomically write an FCPXML sidecar using temp file + fsync + os.replace."""
     target = Path(fcpxml_path)
@@ -482,6 +652,9 @@ def update_sidecar_from_job(job: JobRecord, fcpxml_remote_uri: str | None = None
             "nb_frames": job.nb_frames,
             "camera": job.camera,
             "fcpxml_path": job.fcpxml_path,
+            "event_id": job.event_id,
+            "has_sei": job.has_sei,
+            "sei_summary": job.sei_summary,
         }
     )
     if fcpxml_remote_uri is not None:

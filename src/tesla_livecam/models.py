@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from dataclasses import asdict, dataclass, field
@@ -25,15 +26,53 @@ class JobStatus(StrEnum):
 
 VALID_JOB_STATUSES: tuple[str, ...] = tuple(status.value for status in JobStatus)
 
+TESLA_USB_CAMERAS: tuple[str, ...] = (
+    "front",
+    "back",
+    "left_repeater",
+    "right_repeater",
+    "left_pillar",
+    "right_pillar",
+)
+
 CAMERA_ANGLE_PRESETS: tuple[str, ...] = (
     "all",
     "front",
-    "rear",
+    "back",
+    "left_repeater",
+    "right_repeater",
     "left_pillar",
     "right_pillar",
+    "rear",
     "cabin",
 )
 CAMERA_TAG_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+EVENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+TESLA_CLIP_FILENAME_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})-([A-Za-z0-9_]+)\.mp4$"
+)
+
+
+def validate_event_id(raw: str | None) -> str:
+    """Validate and normalize an event bundle identifier against path traversal."""
+    if not isinstance(raw, str):
+        raise ConfigError(f"event_id must be a string (got {type(raw).__name__})")
+    cleaned = raw.strip()
+    if not cleaned or ".." in cleaned or "/" in cleaned or "\\" in cleaned:
+        raise ConfigError(f"Invalid event_id: {raw!r}")
+    if not EVENT_ID_RE.fullmatch(cleaned):
+        raise ConfigError(
+            f"event_id must match ^[A-Za-z0-9][A-Za-z0-9_.-]{{0,127}}$ (got {cleaned!r})"
+        )
+    return cleaned
+
+
+def detect_camera_from_filename(filename: str) -> str | None:
+    """Extract canonical camera angle from a `YYYY-MM-DD_HH-MM-SS-<camera>.mp4` filename."""
+    match = TESLA_CLIP_FILENAME_RE.fullmatch(filename.strip())
+    if not match:
+        return None
+    return match.group(2)
 
 
 def normalize_camera_name(raw: str | None) -> str:
@@ -108,6 +147,9 @@ class CaptureResult:
     note: str | None = None
     camera: str = "all"
     fcpxml_path: Path | None = None
+    event_id: str | None = None
+    has_sei: bool = False
+    sei_summary: dict[str, Any] | None = None
 
 
 @dataclass(slots=True)
@@ -156,6 +198,9 @@ class JobRecord:
     note: str | None
     camera: str = "all"
     fcpxml_path: str | None = None
+    event_id: str | None = None
+    has_sei: bool = False
+    sei_summary: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the job record to a plain JSON-friendly dictionary."""
@@ -168,6 +213,21 @@ class JobRecord:
         raw_camera = row["camera"] if "camera" in keys else None
         camera = str(raw_camera) if raw_camera is not None and str(raw_camera).strip() else "all"
         fcpxml_path = row["fcpxml_path"] if "fcpxml_path" in keys else None
+        raw_event_id = row["event_id"] if "event_id" in keys else None
+        event_id = (
+            str(raw_event_id).strip()
+            if raw_event_id is not None and str(raw_event_id).strip()
+            else None
+        )
+        has_sei = bool(int(row["has_sei"])) if ("has_sei" in keys and row["has_sei"] is not None) else False
+        sei_summary: dict[str, Any] | None = None
+        if "sei_json" in keys and row["sei_json"]:
+            try:
+                parsed_sei = json.loads(str(row["sei_json"]))
+                if isinstance(parsed_sei, dict):
+                    sei_summary = parsed_sei
+            except (TypeError, ValueError):
+                sei_summary = None
         return cls(
             id=str(row["id"]),
             created_at=str(row["created_at"]),
@@ -198,6 +258,9 @@ class JobRecord:
             note=row["note"],
             camera=camera,
             fcpxml_path=str(fcpxml_path) if fcpxml_path is not None else None,
+            event_id=event_id,
+            has_sei=has_sei,
+            sei_summary=sei_summary,
         )
 
 

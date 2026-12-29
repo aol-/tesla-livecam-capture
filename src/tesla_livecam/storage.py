@@ -18,7 +18,7 @@ from typing import Protocol
 from tesla_livecam.config import AppConfig
 from tesla_livecam.errors import ConfigError, UploadError
 from tesla_livecam.media import compute_sha256
-from tesla_livecam.models import JobRecord, UploadResult, utc_now_iso
+from tesla_livecam.models import JobRecord, UploadResult, utc_now_iso, validate_event_id
 
 logger = logging.getLogger(__name__)
 
@@ -137,18 +137,46 @@ class LocalDirStorageBackend:
                 f"Local recording SHA-256 mismatch for {src_path}: expected {job.sha256}, got {src_sha256}"
             )
 
+        target_dir = (
+            self.dest_dir / validate_event_id(job.event_id)
+            if job.event_id
+            else self.dest_dir
+        )
+
         try:
-            self.dest_dir.mkdir(parents=True, exist_ok=True)
+            target_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            raise UploadError(f"Cannot create destination directory {self.dest_dir}: {exc}") from exc
+            raise UploadError(f"Cannot create destination directory {target_dir}: {exc}") from exc
 
         dest_file, bytes_uploaded, _ = _atomic_copy_verified(
             src_path=src_path,
-            dest_dir=self.dest_dir,
+            dest_dir=target_dir,
             dest_filename=job.filename,
             expected_size=job.size_bytes,
             expected_sha256=job.sha256,
         )
+
+        if job.event_id:
+            for extra_name in ("event.json", f"{job.event_id}.fcpxml"):
+                extra_src = src_path.parent / extra_name
+                if extra_src.is_file():
+                    try:
+                        extra_size = extra_src.stat().st_size
+                        extra_sha = compute_sha256(extra_src)
+                        _atomic_copy_verified(
+                            src_path=extra_src,
+                            dest_dir=target_dir,
+                            dest_filename=extra_name,
+                            expected_size=extra_size,
+                            expected_sha256=extra_sha,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Best-effort copy of %s to %s failed: %s",
+                            extra_name,
+                            target_dir,
+                            exc,
+                        )
 
         sidecar_remote_uri: str | None = None
         if self.upload_sidecar and job.sidecar_path:
@@ -158,7 +186,7 @@ class LocalDirStorageBackend:
                 sidecar_sha = compute_sha256(sidecar_src)
                 dest_sidecar, _, _ = _atomic_copy_verified(
                     src_path=sidecar_src,
-                    dest_dir=self.dest_dir,
+                    dest_dir=target_dir,
                     dest_filename=sidecar_src.name,
                     expected_size=sidecar_size,
                     expected_sha256=sidecar_sha,
@@ -173,7 +201,7 @@ class LocalDirStorageBackend:
                 fcpxml_sha = compute_sha256(fcpxml_src)
                 dest_fcpxml, _, _ = _atomic_copy_verified(
                     src_path=fcpxml_src,
-                    dest_dir=self.dest_dir,
+                    dest_dir=target_dir,
                     dest_filename=fcpxml_src.name,
                     expected_size=fcpxml_size,
                     expected_sha256=fcpxml_sha,
@@ -300,13 +328,25 @@ class GDriveStorageBackend:
         )
 
 
-def _build_http_target_url(template_url: str, filename: str) -> str:
+def _build_http_target_url(
+    template_url: str,
+    filename: str,
+    event_id: str | None = None,
+) -> str:
     encoded_name = urllib.parse.quote(filename, safe="")
-    if "{filename}" in template_url:
-        return template_url.replace("{filename}", encoded_name)
-    parsed = urllib.parse.urlsplit(template_url)
+    resolved = template_url
+    if "{event_id}" in resolved:
+        encoded_ev = urllib.parse.quote(event_id or "single", safe="")
+        resolved = resolved.replace("{event_id}", encoded_ev)
+    if "{filename}" in resolved:
+        return resolved.replace("{filename}", encoded_name)
+    parsed = urllib.parse.urlsplit(resolved)
     base_path = parsed.path.rstrip("/")
-    new_path = f"{base_path}/{encoded_name}"
+    if event_id:
+        encoded_ev = urllib.parse.quote(event_id, safe="")
+        new_path = f"{base_path}/{encoded_ev}/{encoded_name}"
+    else:
+        new_path = f"{base_path}/{encoded_name}"
     return urllib.parse.urlunsplit(
         (parsed.scheme, parsed.netloc, new_path, parsed.query, parsed.fragment)
     )
@@ -395,14 +435,16 @@ class HttpStorageBackend:
         if not src_path.is_file():
             raise UploadError(f"Local recording file does not exist: {src_path}")
 
-        target_url = _build_http_target_url(self.url, job.filename)
+        target_url = _build_http_target_url(self.url, job.filename, event_id=job.event_id)
         bytes_uploaded = self._upload_file(target_url, src_path, "video/mp4")
 
         sidecar_remote_uri: str | None = None
         if self.upload_sidecar and job.sidecar_path:
             sidecar_src = Path(job.sidecar_path)
             if sidecar_src.is_file():
-                sidecar_url = _build_http_target_url(self.url, sidecar_src.name)
+                sidecar_url = _build_http_target_url(
+                    self.url, sidecar_src.name, event_id=job.event_id
+                )
                 try:
                     self._upload_file(sidecar_url, sidecar_src, "application/json")
                     sidecar_remote_uri = sidecar_url
@@ -417,7 +459,9 @@ class HttpStorageBackend:
         if self.upload_sidecar and job.fcpxml_path:
             fcpxml_src = Path(job.fcpxml_path)
             if fcpxml_src.is_file():
-                fcpxml_url = _build_http_target_url(self.url, fcpxml_src.name)
+                fcpxml_url = _build_http_target_url(
+                    self.url, fcpxml_src.name, event_id=job.event_id
+                )
                 try:
                     self._upload_file(fcpxml_url, fcpxml_src, "application/xml; charset=utf-8")
                     fcpxml_remote_uri = fcpxml_url
@@ -463,6 +507,7 @@ class CommandStorageBackend:
             "sidecar_path": job.sidecar_path,
             "fcpxml_path": job.fcpxml_path or "",
             "camera": job.camera,
+            "event_id": job.event_id or "",
             "sha256": job.sha256,
             "vehicle": job.vehicle,
         }

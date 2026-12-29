@@ -12,9 +12,11 @@ from pathlib import Path
 from typing import Any
 
 from tesla_livecam import __version__
+from tesla_livecam.clip30 import run_clip30_pass, watch_clip30_loop
 from tesla_livecam.config import (
     AppConfig,
     default_config_path,
+    expand_path,
     load_config,
     render_default_config,
 )
@@ -23,12 +25,20 @@ from tesla_livecam.errors import (
     AdapterUnavailableError,
     CaptureError,
     ConfigError,
+    IngestError,
     MediaValidationError,
     QueueError,
     TeslaLivecamError,
     UploadError,
 )
-from tesla_livecam.models import CAMERA_ANGLE_PRESETS, VALID_JOB_STATUSES, normalize_camera_name
+from tesla_livecam.ingest import ingest_local_file, scan_inbox
+from tesla_livecam.models import (
+    CAMERA_ANGLE_PRESETS,
+    TESLA_USB_CAMERAS,
+    VALID_JOB_STATUSES,
+    normalize_camera_name,
+    validate_event_id,
+)
 from tesla_livecam.pipeline import LivecamPipeline
 from tesla_livecam.queue import JobQueue
 from tesla_livecam.reminders import check_and_notify_prerequisites
@@ -53,7 +63,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="tesla-livecam",
-        description="Capture 2026 Model Y Tesla Live-Cam recordings and auto-upload to storage.",
+        description="Capture 2026 Model Y Tesla Live-Cam & lossless 6-camera ~30s USB bundles and sync for editing.",
     )
     parser.add_argument(
         "--version",
@@ -104,6 +114,135 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Capture locally and enqueue without uploading immediately",
     )
 
+    p_clip30 = subparsers.add_parser(
+        "clip30",
+        parents=[sub_global],
+        help="Zero-dependency lossless last-~30s 6-camera USB extractor & Pixel 11 Pro pusher",
+    )
+    p_clip30.add_argument(
+        "--usb-root",
+        default=None,
+        help="TeslaCam USB root, SavedClips/SentryClips event folder, or RecentClips directory",
+    )
+    p_clip30.add_argument(
+        "--out-dir",
+        default=None,
+        help="Local outbox directory for extracted <event_id>/ bundles (Syncthing / staging)",
+    )
+    p_clip30.add_argument(
+        "--duration",
+        type=float,
+        default=None,
+        help="Target clip duration in seconds (default: 30)",
+    )
+    p_clip30.add_argument(
+        "--post-pad",
+        type=float,
+        default=None,
+        help="Seconds to include after event.json trigger timestamp (default: 5)",
+    )
+    p_clip30.add_argument(
+        "--source-mode",
+        choices=("auto", "events", "saved", "sentry", "recent"),
+        default="auto",
+        help="Which TeslaCam source directories to inspect (default: auto)",
+    )
+    p_clip30.add_argument(
+        "--include-recent",
+        action="store_true",
+        help="Also extract the latest ~30s window from RecentClips when scanning a TeslaCam root",
+    )
+    p_clip30.add_argument(
+        "--latest-only",
+        action="store_true",
+        help="Process only the single latest discovered event",
+    )
+    p_clip30.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-extract events even if already marked extracted in clip30_state.json",
+    )
+    p_clip30.add_argument(
+        "--cameras",
+        default=None,
+        help=f"Comma-separated camera filter (available: {', '.join(TESLA_USB_CAMERAS)})",
+    )
+    p_clip30.add_argument(
+        "--settle-ms",
+        type=int,
+        default=None,
+        help="Wait time in ms to verify live USB file size/mtime stability (default: 0 for --once, config for --watch)",
+    )
+    p_clip30.add_argument(
+        "--push-url",
+        default=None,
+        help="HTTP PUT URL template (supports {gateway_ip}, {event_id}, {filename}, {camera})",
+    )
+    p_clip30.add_argument(
+        "--push-token",
+        default=None,
+        help="Bearer token for --push-url / --gateway-port HTTP PUT",
+    )
+    p_clip30.add_argument(
+        "--gateway-port",
+        type=int,
+        default=None,
+        help="Auto-push via HTTP PUT to /proc/net/route default gateway IP on this port",
+    )
+    p_clip30.add_argument(
+        "--gateway-iface",
+        default=None,
+        help="Preferred network interface (e.g. wlan0) when reading /proc/net/route",
+    )
+    mode_grp = p_clip30.add_mutually_exclusive_group()
+    mode_grp.add_argument(
+        "--once",
+        action="store_true",
+        help="Run a single discovery, extraction, and push pass (default)",
+    )
+    mode_grp.add_argument(
+        "--watch",
+        action="store_true",
+        help="Continuously watch --usb-root and push new ~30s bundles to Pixel 11 Pro",
+    )
+    p_clip30.add_argument(
+        "--poll-interval",
+        type=float,
+        default=None,
+        help="Watch mode polling interval in seconds (default: 2)",
+    )
+
+    p_ingest = subparsers.add_parser(
+        "ingest",
+        parents=[sub_global],
+        help="Ingest synced Pixel 11 Pro 6-camera bundles from watched inbox or an explicit path",
+    )
+    p_ingest.add_argument(
+        "--inbox",
+        default=None,
+        help="Override inbox directory to scan (default: general.inbox_dir)",
+    )
+    p_ingest.add_argument(
+        "--path",
+        default=None,
+        help="Ingest an explicit event folder or .mp4 file directly",
+    )
+    p_ingest.add_argument(
+        "--event-id",
+        default=None,
+        help="Explicit event_id when using --path",
+    )
+    p_ingest.add_argument(
+        "--keep-inbox",
+        action="store_true",
+        help="Keep files in inbox after ingesting instead of removing them",
+    )
+    p_ingest.add_argument(
+        "--no-upload",
+        action="store_true",
+        help="Ingest locally and enqueue without running storage upload immediately",
+    )
+
     p_status = subparsers.add_parser(
         "status",
         parents=[sub_global],
@@ -127,7 +266,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_serve = subparsers.add_parser(
         "serve",
         parents=[sub_global],
-        help="Run the local HTTP trigger and background retry server",
+        help="Run the 6-Camera Web Studio, streaming PUT /ingest server, and background retry loop",
     )
     p_serve.add_argument("--host", default=None, help="Override bind host")
     p_serve.add_argument("--port", type=int, default=None, help="Override bind port (1..65535)")
@@ -141,6 +280,19 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _parse_cameras_csv(raw_csv: str | None) -> set[str] | None:
+    if raw_csv is None or not raw_csv.strip():
+        return None
+    cams: set[str] = set()
+    for part in raw_csv.split(","):
+        cleaned = part.strip()
+        if cleaned:
+            cams.add(normalize_camera_name(cleaned))
+    if not cams:
+        raise ConfigError("--cameras must contain at least one valid camera name")
+    return cams
+
+
 def _validate_cli_args(args: argparse.Namespace) -> None:
     cmd = args.command
     if cmd == "capture":
@@ -152,6 +304,21 @@ def _validate_cli_args(args: argparse.Namespace) -> None:
             )
         if args.camera is not None:
             normalize_camera_name(args.camera)
+    elif cmd == "clip30":
+        if args.duration is not None and args.duration <= 0:
+            raise ConfigError(f"--duration must be > 0, got {args.duration}")
+        if args.post_pad is not None and args.post_pad < 0:
+            raise ConfigError(f"--post-pad must be >= 0, got {args.post_pad}")
+        if args.settle_ms is not None and args.settle_ms < 0:
+            raise ConfigError(f"--settle-ms must be >= 0, got {args.settle_ms}")
+        if args.gateway_port is not None and not (0 <= args.gateway_port <= 65535):
+            raise ConfigError(f"--gateway-port must be between 0 and 65535, got {args.gateway_port}")
+        if args.poll_interval is not None and args.poll_interval <= 0:
+            raise ConfigError(f"--poll-interval must be > 0, got {args.poll_interval}")
+        _parse_cameras_csv(args.cameras)
+    elif cmd == "ingest":
+        if args.event_id is not None:
+            validate_event_id(args.event_id)
     elif cmd == "status":
         if args.status is not None and args.status not in VALID_JOB_STATUSES:
             raise ConfigError(
@@ -207,8 +374,10 @@ def _handle_init(args: argparse.Namespace) -> int:
     _configure_logging(config, args.json)
 
     recordings_dir = Path(config.general.recordings_dir).expanduser()
+    inbox_dir = Path(config.general.inbox_dir).expanduser()
     state_dir = Path(config.general.state_dir).expanduser()
     recordings_dir.mkdir(parents=True, exist_ok=True)
+    inbox_dir.mkdir(parents=True, exist_ok=True)
     state_dir.mkdir(parents=True, exist_ok=True)
     if config.storage.backend == "local_dir":
         Path(config.storage.local_dir.dest_dir).expanduser().mkdir(parents=True, exist_ok=True)
@@ -219,6 +388,7 @@ def _handle_init(args: argparse.Namespace) -> int:
                 "config_path": str(target_path),
                 "created": created,
                 "recordings_dir": str(recordings_dir),
+                "inbox_dir": str(inbox_dir),
                 "state_dir": str(state_dir),
             }
         )
@@ -228,6 +398,7 @@ def _handle_init(args: argparse.Namespace) -> int:
         else:
             print(f"Config already exists (not overwritten; pass --force to overwrite): {target_path}")
         print(f"Recordings directory: {recordings_dir}")
+        print(f"Watched inbox dir:    {inbox_dir}")
         print(f"State directory:      {state_dir}")
         if config.storage.backend == "local_dir":
             print(f"Local upload dest:    {Path(config.storage.local_dir.dest_dir).expanduser()}")
@@ -280,6 +451,178 @@ def _handle_capture(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def _handle_clip30(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    _configure_logging(config, args.json)
+
+    c30 = config.clip30
+    usb_raw = args.usb_root if args.usb_root is not None else c30.usb_root
+    if not usb_raw or not str(usb_raw).strip():
+        raise ConfigError(
+            "Missing Tesla USB source path: pass --usb-root <dir> or set [clip30].usb_root in config.toml"
+        )
+    usb_root = expand_path(usb_raw)
+    out_dir = expand_path(args.out_dir) if args.out_dir is not None else Path(c30.out_dir).expanduser()
+    duration = float(args.duration if args.duration is not None else c30.clip_seconds)
+    post_pad = float(args.post_pad if args.post_pad is not None else c30.post_pad_seconds)
+    settle_ms = (
+        args.settle_ms
+        if args.settle_ms is not None
+        else (c30.settle_ms if args.watch else 0)
+    )
+    push_url = args.push_url if args.push_url is not None else c30.push_url
+    push_token = args.push_token if args.push_token is not None else c30.push_token
+    gateway_port = args.gateway_port if args.gateway_port is not None else c30.gateway_port
+    gateway_iface = args.gateway_iface if args.gateway_iface is not None else c30.gateway_iface
+    poll_interval = float(
+        args.poll_interval if args.poll_interval is not None else c30.poll_interval_seconds
+    )
+    cameras_filter = _parse_cameras_csv(args.cameras)
+
+    common_kwargs: dict[str, Any] = {
+        "duration_seconds": duration,
+        "post_pad_seconds": post_pad,
+        "source_mode": args.source_mode,
+        "include_recent": bool(args.include_recent),
+        "latest_only": bool(args.latest_only),
+        "force_reextract": bool(args.force),
+        "cameras_filter": cameras_filter,
+        "settle_ms": settle_ms,
+        "push_url": push_url,
+        "push_token": push_token,
+        "gateway_port": gateway_port,
+        "gateway_iface": gateway_iface,
+        "push_command_argv": c30.push_command_argv,
+        "push_timeout_seconds": c30.push_timeout_seconds,
+    }
+
+    if args.watch:
+        summary = watch_clip30_loop(
+            usb_root=usb_root,
+            out_dir=out_dir,
+            state_dir=config.general.state_dir,
+            poll_interval_seconds=poll_interval,
+            **common_kwargs,
+        )
+    else:
+        summary = run_clip30_pass(
+            usb_root=usb_root,
+            out_dir=out_dir,
+            state_dir=config.general.state_dir,
+            **common_kwargs,
+        )
+
+    if summary.push_pending > 0:
+        exit_code = 4
+    elif summary.extracted == 0 and summary.errors:
+        exit_code = 3
+    else:
+        exit_code = 0
+
+    if args.json:
+        _emit_json(summary.to_dict())
+    else:
+        print(
+            f"clip30 summary: discovered={summary.discovered} extracted={summary.extracted} "
+            f"skipped_existing={summary.skipped_existing} unready={summary.skipped_unready} "
+            f"pushed={summary.pushed} push_pending={summary.push_pending}"
+        )
+        for b in summary.bundles:
+            cams = ", ".join(c.camera for c in b.clips)
+            print(
+                f"  - {b.event_id}: {b.camera_count} cams ({cams}) ~{b.duration_seconds:.1f}s -> {b.bundle_dir}"
+            )
+        for err in summary.errors:
+            print(f"  ! {err}")
+    return exit_code
+
+
+def _handle_ingest(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    _configure_logging(config, args.json)
+
+    with LivecamPipeline(config) as pipeline:
+        if args.path is not None:
+            target = expand_path(args.path)
+            if not target.exists():
+                raise ConfigError(f"Ingest --path does not exist: {target}")
+            outcomes = []
+            if target.is_dir():
+                ev_id = validate_event_id(args.event_id or target.name)
+                files = sorted(
+                    f
+                    for f in target.iterdir()
+                    if f.is_file()
+                    and not f.name.startswith(".")
+                    and (f.name.lower() in ("event.json", "thumb.png") or f.name.lower().endswith(".mp4"))
+                )
+                for f in files:
+                    outcomes.append(
+                        ingest_local_file(
+                            pipeline,
+                            src_path=f,
+                            event_id=ev_id,
+                            source_detail="cli",
+                            no_upload=args.no_upload,
+                        )
+                    )
+            else:
+                ev_id = validate_event_id(args.event_id or target.stem)
+                outcomes.append(
+                    ingest_local_file(
+                        pipeline,
+                        src_path=target,
+                        event_id=ev_id,
+                        source_detail="cli",
+                        no_upload=args.no_upload,
+                    )
+                )
+
+            any_retry = (
+                not args.no_upload
+                and any(o.job is not None and o.job.status != "uploaded" for o in outcomes)
+            )
+            payload = {
+                "scanned": len(outcomes),
+                "ingested": sum(0 if o.deduplicated else 1 for o in outcomes),
+                "deduplicated": sum(1 if o.deduplicated else 0 for o in outcomes),
+                "items": [o.to_dict() for o in outcomes],
+            }
+            if args.json:
+                _emit_json(payload)
+            else:
+                print(
+                    f"Ingested {payload['ingested']} file(s) "
+                    f"(deduplicated={payload['deduplicated']}) into {config.general.recordings_dir}"
+                )
+            return 4 if any_retry else 0
+
+        inbox_override = expand_path(args.inbox) if args.inbox is not None else None
+        keep_override = True if args.keep_inbox else None
+        summary = scan_inbox(
+            pipeline,
+            inbox_dir=inbox_override,
+            keep_inbox=keep_override,
+            no_upload=args.no_upload,
+        )
+
+    any_retry = (
+        not args.no_upload
+        and any(o.job is not None and o.job.status != "uploaded" for o in summary.items)
+    )
+    exit_code = 1 if (summary.errors and summary.ingested == 0) else (4 if any_retry else 0)
+    if args.json:
+        _emit_json(summary.to_dict())
+    else:
+        print(
+            f"Inbox scan: scanned={summary.scanned} ingested={summary.ingested} "
+            f"deduplicated={summary.deduplicated} deferred={summary.deferred_unready}"
+        )
+        for err in summary.errors:
+            print(f"  ! {err}")
+    return exit_code
+
+
 def _handle_status(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     _configure_logging(config, args.json)
@@ -303,9 +646,10 @@ def _handle_status(args: argparse.Namespace) -> int:
         else:
             for job in jobs:
                 dest = job.remote_uri or job.last_error or "-"
+                ev_tag = f"[{job.event_id}] " if job.event_id else ""
                 print(
                     f"{job.id}  {job.status:<13}  attempts={job.attempt_count}/{job.max_attempts}  "
-                    f"{job.filename}  {dest}"
+                    f"{ev_tag}{job.filename}  {dest}"
                 )
     return 0
 
@@ -383,6 +727,8 @@ def _exit_code_for_error(exc: Exception) -> int:
         return 3
     if isinstance(exc, UploadError):
         return 4
+    if isinstance(exc, IngestError):
+        return 3
     if isinstance(exc, QueueError):
         return 1
     if isinstance(exc, TeslaLivecamError):
@@ -418,6 +764,10 @@ def main(argv: list[str] | None = None) -> int:
             return _handle_init(args)
         if args.command == "capture":
             return _handle_capture(args)
+        if args.command == "clip30":
+            return _handle_clip30(args)
+        if args.command == "ingest":
+            return _handle_ingest(args)
         if args.command == "status":
             return _handle_status(args)
         if args.command == "retry":
