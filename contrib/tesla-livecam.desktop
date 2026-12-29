@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Tesla Live-Cam Capture
+GenericName=Live-Cam Recorder
+Comment=Capture 2026 Model Y Tesla Live-Cam and auto-upload to storage
+Exec=tesla-livecam capture
+Icon=camera-video
+Terminal=false
+Categories=AudioVideo;Video;Utility;
+Keywords=tesla;livecam;sentry;capture;model-y;
+StartupNotify=false

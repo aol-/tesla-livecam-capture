@@ -1,0 +1,17 @@
+[Unit]
+Description=Tesla Live-Cam Capture HTTP Trigger & Retry Server
+Documentation=https://github.com/aol-/tesla-livecam-capture
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin"
+ExecStart=/usr/bin/env tesla-livecam serve
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

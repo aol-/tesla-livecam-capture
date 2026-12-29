@@ -1,0 +1,19 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tesla-livecam"
+version = "0.1.0"
+description = "Personal production tool to capture Tesla Live-Cam recordings for a 2026 Model Y and auto-upload them for editing."
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+tesla-livecam = "tesla_livecam.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8.0"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tesla_livecam"]

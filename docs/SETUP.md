@@ -1,0 +1,241 @@
+# Setup Guide: 2026 Model Y, Capture Adapters, Storage & Daily Triggers
+
+This guide covers all one-time vehicle, account, phone, storage, and desktop/daemon setup steps required to run `tesla-livecam` every day with a **2026 Model Y**.
+
+---
+
+## 1. One-Time 2026 Model Y & Tesla Account Setup
+
+Tesla Sentry Mode Live Camera streams end-to-end encrypted video over Tesla's **Hermes / WebRTC** protocol directly to the authenticated Tesla mobile app. Because Tesla's Fleet API does not expose a public live-camera video endpoint, `tesla-livecam` captures the live view from either:
+- an Android phone running the Tesla app (`adb` adapter), or
+- a local stream/HDMI/`go2rtc` bridge (`stream` or `command` adapter).
+
+Before capturing from your vehicle, complete these one-time Tesla prerequisites:
+
+1. **Tesla Premium Connectivity**: Ensure the 2026 Model Y has an active **Premium Connectivity** subscription (required by Tesla for remote Live Camera viewing over cellular/Wi-Fi).
+2. **Enable Sentry Mode**: On the 2026 Model Y touchscreen, open **Controls > Safety > Sentry Mode** and turn it **ON** (you may keep *Exclude Home* / *Exclude Work* off if you want to trigger Live-Cam while parked there).
+3. **Enable Live Camera Viewing**: On the vehicle touchscreen under **Controls > Safety > Sentry Mode**, enable **View Live Camera via Mobile App**.
+4. **Verify in the Tesla Mobile App**: Park and lock the car (or trigger Sentry Standby), open the Tesla app, go to **Safety & Drivers > Sentry Mode > View Live Camera**, and confirm all exterior/cabin camera feeds render cleanly.
+
+---
+
+## 2. Capture Adapter Setup
+
+Edit `~/.config/tesla-livecam/config.toml` (created by `tesla-livecam init`).
+
+### Option A: Android Phone via ADB (`adapter = "adb"`) — Recommended
+
+Uses Android's built-in `screenrecord` over USB or Wireless ADB (`exec-out` streams directly to disk with zero phone storage residue; `pull` records to a unique temporary file on `/sdcard` and always removes it in `finally`).
+
+1. **Install ADB on Linux**:
+   ```bash
+   # Arch Linux
+   sudo pacman -S android-tools
+   # Debian / Ubuntu
+   sudo apt install adb
+   ```
+2. **Enable Developer Options on Android**:
+   - Open **Settings > About phone** and tap **Build number** 7 times.
+   - Open **Settings > System > Developer options**.
+3. **Authorize USB or Wireless Debugging**:
+   - **USB**: Enable **USB debugging**, plug in your phone, and accept the *"Allow USB debugging?"* prompt.
+   - **Wireless Debugging (Android 11+)**: Enable **Wireless debugging**, tap **Pair device with pairing code**, and run:
+     ```bash
+     adb pair <phone-ip>:<pair-port>
+     adb connect <phone-ip>:<connect-port>
+     ```
+4. **Verify authorization**:
+   ```bash
+   adb devices
+   # Expected: <serial-or-ip:port>    device
+   ```
+5. **Configure `config.toml`**:
+   ```toml
+   [capture]
+   adapter = "adb"
+   duration_seconds = 15       # Android screenrecord hard limit: 1..180 seconds
+   # Optional crop/rotate if phone UI bars or portrait orientation need cleanup:
+   # video_filter = "crop=1920:1080:0:0"
+
+   [capture.adb]
+   adb_bin = "adb"
+   serial = ""                 # Required only if >1 ADB device is connected
+   method = "exec-out"         # "exec-out" (streaming) or "pull"
+   bit_rate = 8000000
+   size = ""                   # Optional e.g. "1280x720"
+   ```
+
+> **Important Android Limit**: `screenrecord` enforces a hard maximum duration of **180 seconds** (`3` minutes). `tesla-livecam` rejects `duration > 180` upfront with an actionable `ConfigError`.
+
+### Option B: Local Stream / WebRTC Bridge / Capture Card (`adapter = "stream"`)
+
+Use `stream` if you feed the Tesla Live-Cam view into a local RTSP/HTTP/HLS stream (for example via `go2rtc`, an HDMI USB capture card at `/dev/video0`, or an IP stream):
+
+```toml
+[capture]
+adapter = "stream"
+duration_seconds = 30
+
+[capture.stream]
+url = "rtsp://127.0.0.1:8554/tesla-livecam"   # or "/dev/video0"
+input_format = ""                              # e.g. "v4l2" for /dev/video0, "rtsp" for RTSP
+input_args = []                                # e.g. ["-rtsp_transport", "tcp"]
+reencode = false                               # set true if input needs transcoding to H.264/MP4
+```
+
+### Option C: Custom Capture Command (`adapter = "command"`)
+
+Run any custom capture tool (e.g., `wf-recorder` on Wayland or a custom script) writing to `{output_path}`:
+
+```toml
+[capture]
+adapter = "command"
+duration_seconds = 20
+
+[capture.command]
+argv = ["my-livecam-grab", "--out", "{output_path}", "--seconds", "{duration}"]
+timeout_seconds = 120
+```
+
+Available placeholders: `{output_path}`, `{duration}`, `{vehicle}`, `{timestamp}`.
+
+---
+
+## 3. Storage Backend Setup
+
+### Option A: Local Editing Folder or Mounted NAS (`backend = "local_dir"` — Default)
+
+Atomically writes `.mp4` and `.json` sidecars via `.part.<pid>.tmp` + `fsync()` + SHA-256 verification + `os.replace()` so your NLE never reads a half-written file:
+
+```toml
+[storage]
+backend = "local_dir"
+upload_sidecar = true
+
+[storage.local_dir]
+dest_dir = "~/Videos/tesla-livecam-edit"   # or e.g. "/mnt/nas/Tesla/LiveCam"
+```
+
+### Option B: Google Drive (`backend = "gdrive"`)
+
+Uses the `gdrive` CLI (`gdrive mutate upload <file> [--parent <folder_id>] --json`):
+
+1. **Authenticate `gdrive`** (one-time):
+   ```bash
+   gdrive auth login
+   gdrive auth status
+   ```
+2. **Optional target folder ID**: Open your destination Google Drive folder in a browser and copy the ID from `https://drive.google.com/drive/folders/<FOLDER_ID>`.
+3. **Configure `config.toml`**:
+   ```toml
+   [storage]
+   backend = "gdrive"
+   upload_sidecar = true
+
+   [storage.gdrive]
+   gdrive_bin = "gdrive"
+   folder_id = "your_google_drive_folder_id"
+   timeout_seconds = 300
+   ```
+4. Run `tesla-livecam doctor` to verify `gdrive` is found and logged in.
+
+### Option C: HTTP / WebDAV / Presigned URL (`backend = "http"`)
+
+Streams the `.mp4` over HTTP `PUT` or `POST` using `Content-Length` and optional `Authorization: Bearer <token>`:
+
+```toml
+[storage]
+backend = "http"
+# IMPORTANT: Set upload_sidecar = false when uploading to single-object presigned URLs
+# (such as S3/R2/GCS presigned PUT URLs) that only authorize a single object key.
+upload_sidecar = true
+
+[storage.http]
+url = "https://nas.example.local/webdav/tesla-livecam/{filename}"
+method = "PUT"
+bearer_token = ""             # or export TESLA_LIVECAM_HTTP_TOKEN="..."
+timeout_seconds = 120
+expected_statuses = [200, 201, 204]
+```
+
+If `{filename}` is omitted from `storage.http.url`, `tesla-livecam` appends `/{filename}` to the URL path. When `upload_sidecar = true`, the `.json` sidecar is uploaded best-effort after the `.mp4` succeeds.
+
+### Option D: `rclone` / `scp` / Custom Command (`backend = "command"`)
+
+```toml
+[storage]
+backend = "command"
+
+[storage.command]
+argv = ["rclone", "copyto", "{file_path}", "gdrive:Tesla/LiveCam/{filename}"]
+timeout_seconds = 300
+```
+
+Available placeholders: `{file_path}`, `{filename}`, `{sidecar_path}`, `{sha256}`, `{vehicle}`.
+
+---
+
+## 4. One-Action Daily Triggers
+
+### Desktop Launcher & GNOME Custom Keyboard Shortcut
+
+1. Install the desktop entry:
+   ```bash
+   install -Dm644 contrib/tesla-livecam.desktop ~/.local/share/applications/tesla-livecam.desktop
+   ```
+2. Bind a global shortcut in **GNOME Settings > Keyboard > Keyboard Shortcuts > Custom Shortcuts**:
+   - **Name**: `Capture Tesla Live-Cam`
+   - **Command**: `tesla-livecam capture`
+   - **Shortcut**: e.g. `Super+Shift+T`
+
+When `general.notify = true`, `notify-send` displays a toast on completion or if an upload is queued for automatic retry.
+
+### Background HTTP Server & Retry Timer (`systemd --user`)
+
+Run `tesla-livecam serve` in the background so your phone or desktop can trigger captures over HTTP, and enable the periodic retry catch-up timer:
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp contrib/tesla-livecam.service \
+   contrib/tesla-livecam-retry.service \
+   contrib/tesla-livecam-retry.timer \
+   ~/.config/systemd/user/
+
+systemctl --user daemon-reload
+systemctl --user enable --now tesla-livecam.service
+systemctl --user enable --now tesla-livecam-retry.timer
+
+# Check status and logs:
+systemctl --user status tesla-livecam.service
+journalctl --user -u tesla-livecam.service -f
+```
+
+### Phone HTTP Shortcut (iOS Shortcuts / Android Tasker)
+
+1. Set a strong token in `config.toml`:
+   ```toml
+   [server]
+   host = "0.0.0.0"            # or Tailscale/LAN IP (keep 127.0.0.1 for local-only)
+   port = 8787
+   auth_token = "replace-with-a-random-secret-token"
+   retry_interval_seconds = 60
+   ```
+2. Create an iOS Shortcut or Android Tasker HTTP Request action:
+   - **Method**: `POST`
+   - **URL**: `http://<your-linux-host>:8787/trigger`
+   - **Headers**:
+     - `Authorization: Bearer replace-with-a-random-secret-token`
+     - `Content-Type: application/json`
+   - **Body**: `{"duration": 20, "async": true}`
+
+Use `"async": true` for instant `202 Accepted` feedback on your phone while the Linux host completes capture, normalization, validation, and auto-upload in the background.
+
+---
+
+## 5. Troubleshooting
+
+Run `tesla-livecam doctor` anytime to diagnose issues:
+- **`ffmpeg`/`ffprobe` not found**: Install `ffmpeg` or set `capture.ffmpeg_bin` / `capture.ffprobe_bin`.
+- **ADB device `unauthorized`**: Unlock your Android screen and accept the RSA fingerprint prompt, then re-run `adb devices`.
+- **`gdrive` not logged in**: Run `gdrive auth login` and verify with `gdrive auth status`.
+- **Uploads stuck in `pending_retry`**: Check `tesla-livecam status`, verify network/destination, and run `tesla-livecam retry` (or `tesla-livecam retry --include-failed` after exhausting `max_attempts`).
