@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import urllib.error
@@ -164,6 +165,21 @@ class LocalDirStorageBackend:
                 )
                 sidecar_remote_uri = str(dest_sidecar)
 
+        fcpxml_remote_uri: str | None = None
+        if self.upload_sidecar and job.fcpxml_path:
+            fcpxml_src = Path(job.fcpxml_path)
+            if fcpxml_src.is_file():
+                fcpxml_size = fcpxml_src.stat().st_size
+                fcpxml_sha = compute_sha256(fcpxml_src)
+                dest_fcpxml, _, _ = _atomic_copy_verified(
+                    src_path=fcpxml_src,
+                    dest_dir=self.dest_dir,
+                    dest_filename=fcpxml_src.name,
+                    expected_size=fcpxml_size,
+                    expected_sha256=fcpxml_sha,
+                )
+                fcpxml_remote_uri = str(dest_fcpxml)
+
         return UploadResult(
             backend=self.name,
             remote_id=None,
@@ -171,6 +187,7 @@ class LocalDirStorageBackend:
             uploaded_at=utc_now_iso(),
             bytes_uploaded=bytes_uploaded,
             sidecar_remote_uri=sidecar_remote_uri,
+            fcpxml_remote_uri=fcpxml_remote_uri,
         )
 
 
@@ -187,10 +204,10 @@ class GDriveStorageBackend:
         self.upload_sidecar = config.storage.upload_sidecar
 
     def _run_gdrive_upload(self, gdrive_exe: str, file_path: Path) -> str:
-        cmd = [gdrive_exe, "mutate", "upload", str(file_path)]
+        cmd = [gdrive_exe, "mutate", "upload"]
         if self.folder_id:
             cmd.extend(["--parent", self.folder_id])
-        cmd.append("--json")
+        cmd.extend(["--json", str(file_path)])
 
         try:
             proc = subprocess.run(
@@ -258,6 +275,20 @@ class GDriveStorageBackend:
                         exc,
                     )
 
+        fcpxml_remote_uri: str | None = None
+        if self.upload_sidecar and job.fcpxml_path:
+            fcpxml_src = Path(job.fcpxml_path)
+            if fcpxml_src.is_file():
+                try:
+                    fcpxml_id = self._run_gdrive_upload(gdrive_exe, fcpxml_src)
+                    fcpxml_remote_uri = f"gdrive://{fcpxml_id}"
+                except Exception as exc:
+                    logger.warning(
+                        "Best-effort FCPXML upload to gdrive failed for %s: %s",
+                        fcpxml_src.name,
+                        exc,
+                    )
+
         return UploadResult(
             backend=self.name,
             remote_id=remote_id,
@@ -265,6 +296,7 @@ class GDriveStorageBackend:
             uploaded_at=utc_now_iso(),
             bytes_uploaded=src_path.stat().st_size,
             sidecar_remote_uri=sidecar_remote_uri,
+            fcpxml_remote_uri=fcpxml_remote_uri,
         )
 
 
@@ -381,6 +413,21 @@ class HttpStorageBackend:
                         exc,
                     )
 
+        fcpxml_remote_uri: str | None = None
+        if self.upload_sidecar and job.fcpxml_path:
+            fcpxml_src = Path(job.fcpxml_path)
+            if fcpxml_src.is_file():
+                fcpxml_url = _build_http_target_url(self.url, fcpxml_src.name)
+                try:
+                    self._upload_file(fcpxml_url, fcpxml_src, "application/xml; charset=utf-8")
+                    fcpxml_remote_uri = fcpxml_url
+                except Exception as exc:
+                    logger.warning(
+                        "Best-effort FCPXML upload to %s failed: %s",
+                        fcpxml_url,
+                        exc,
+                    )
+
         return UploadResult(
             backend=self.name,
             remote_id=None,
@@ -388,6 +435,7 @@ class HttpStorageBackend:
             uploaded_at=utc_now_iso(),
             bytes_uploaded=bytes_uploaded,
             sidecar_remote_uri=sidecar_remote_uri,
+            fcpxml_remote_uri=fcpxml_remote_uri,
         )
 
 
@@ -413,18 +461,25 @@ class CommandStorageBackend:
             "file_path": job.local_path,
             "filename": job.filename,
             "sidecar_path": job.sidecar_path,
+            "fcpxml_path": job.fcpxml_path or "",
+            "camera": job.camera,
             "sha256": job.sha256,
             "vehicle": job.vehicle,
         }
 
+        placeholder_re = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}|\{\}")
+
+        def _replace_placeholder(match: re.Match[str]) -> str:
+            key = match.group(1)
+            if not key or key not in context:
+                raise ConfigError(
+                    f"Invalid placeholder in storage.command.argv token {token!r}: {match.group(0)!r}"
+                )
+            return str(context[key])
+
         formatted_argv: list[str] = []
         for token in self.argv:
-            try:
-                formatted_argv.append(str(token).format(**context))
-            except (KeyError, ValueError, IndexError) as exc:
-                raise ConfigError(
-                    f"Invalid placeholder in storage.command.argv token {token!r}: {exc}"
-                ) from exc
+            formatted_argv.append(placeholder_re.sub(_replace_placeholder, str(token)))
 
         try:
             proc = subprocess.run(

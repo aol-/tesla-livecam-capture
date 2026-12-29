@@ -1,4 +1,4 @@
-"""Media hashing, naming, normalization, ffprobe validation, and atomic JSON sidecars."""
+"""Media hashing, naming, normalization, ffprobe validation, FCPXML, and atomic JSON sidecars."""
 
 from __future__ import annotations
 
@@ -9,13 +9,24 @@ import re
 import shutil
 import subprocess
 from datetime import datetime, timezone
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
+from xml.sax.saxutils import quoteattr
 
 from tesla_livecam.errors import AdapterUnavailableError, CaptureError, ConfigError, MediaValidationError
 from tesla_livecam.models import JobRecord, MediaInfo
 
 VEHICLE_SLUG_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_FCPXML_AUDIO_RATE_MAP: dict[int, str] = {
+    32000: "32k",
+    44100: "44.1k",
+    48000: "48k",
+    88200: "88.2k",
+    96000: "96k",
+    176400: "176.4k",
+    192000: "192k",
+}
 
 
 def resolve_binary(bin_name: str, install_hint: str) -> str:
@@ -62,7 +73,8 @@ def build_recording_paths(
     directory = Path(recordings_dir)
     mp4_path = directory / f"{base_stem}.mp4"
     json_path = directory / f"{base_stem}.json"
-    if not mp4_path.exists() and not json_path.exists():
+    fcpxml_path = directory / f"{base_stem}.fcpxml"
+    if not mp4_path.exists() and not json_path.exists() and not fcpxml_path.exists():
         return mp4_path, json_path
 
     index = 1
@@ -70,7 +82,8 @@ def build_recording_paths(
         candidate_stem = f"{base_stem}_{index:02d}"
         mp4_path = directory / f"{candidate_stem}.mp4"
         json_path = directory / f"{candidate_stem}.json"
-        if not mp4_path.exists() and not json_path.exists():
+        fcpxml_path = directory / f"{candidate_stem}.fcpxml"
+        if not mp4_path.exists() and not json_path.exists() and not fcpxml_path.exists():
             return mp4_path, json_path
         index += 1
 
@@ -164,10 +177,15 @@ def probe_media(
         raise MediaValidationError(f"ffprobe output missing streams for {target}")
 
     video_stream: dict[str, Any] | None = None
+    audio_stream: dict[str, Any] | None = None
     for stream in streams:
-        if isinstance(stream, dict) and stream.get("codec_type") == "video":
+        if not isinstance(stream, dict):
+            continue
+        codec_type = stream.get("codec_type")
+        if codec_type == "video" and video_stream is None:
             video_stream = stream
-            break
+        elif codec_type == "audio" and audio_stream is None:
+            audio_stream = stream
     if video_stream is None:
         raise MediaValidationError(f"No video stream found in {target}")
 
@@ -209,6 +227,29 @@ def probe_media(
     codec = str(video_stream.get("codec_name") or "unknown")
     sha256 = compute_sha256(target)
 
+    has_audio = audio_stream is not None
+    audio_codec: str | None = None
+    audio_sample_rate: int | None = None
+    audio_channels: int | None = None
+    if audio_stream is not None:
+        audio_codec = str(audio_stream.get("codec_name") or "unknown")
+        raw_sr = audio_stream.get("sample_rate")
+        if raw_sr is not None and not isinstance(raw_sr, bool):
+            try:
+                sr_val = int(str(raw_sr).strip())
+            except ValueError:
+                sr_val = 0
+            if sr_val > 0:
+                audio_sample_rate = sr_val
+        raw_ch = audio_stream.get("channels")
+        if raw_ch is not None and not isinstance(raw_ch, bool):
+            try:
+                ch_val = int(raw_ch)
+            except (TypeError, ValueError):
+                ch_val = 0
+            if ch_val > 0:
+                audio_channels = ch_val
+
     return MediaInfo(
         path=target,
         size_bytes=size_bytes,
@@ -219,6 +260,10 @@ def probe_media(
         codec=codec,
         fps=fps,
         nb_frames=nb_frames,
+        has_audio=has_audio,
+        audio_codec=audio_codec,
+        audio_sample_rate=audio_sample_rate,
+        audio_channels=audio_channels,
     )
 
 
@@ -228,6 +273,8 @@ def normalize_to_faststart(
     ffmpeg_bin: str = "ffmpeg",
     video_filter: str = "",
     reencode: bool = False,
+    keep_audio: bool = True,
+    metadata: dict[str, str] | None = None,
     timeout_seconds: int = 120,
 ) -> None:
     """Remux or transcode raw_path into final_path with -movflags +faststart atomically."""
@@ -241,13 +288,23 @@ def normalize_to_faststart(
     remux_part = dst.with_name(f"{dst.name}.remux.part.mp4")
 
     vf = video_filter.strip()
-    cmd = [ffmpeg, "-y", "-v", "error", "-i", str(src)]
+    cmd = [ffmpeg, "-y", "-v", "error", "-i", str(src), "-map", "0:v:0"]
+    if keep_audio:
+        cmd.extend(["-map", "0:a?"])
     if vf:
         cmd.extend(["-vf", vf])
     if reencode or vf:
-        cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-an"])
+        cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast"])
     else:
-        cmd.extend(["-c:v", "copy", "-an"])
+        cmd.extend(["-c:v", "copy"])
+    if keep_audio:
+        cmd.extend(["-c:a", "aac", "-b:a", "128k"])
+    else:
+        cmd.append("-an")
+    if metadata:
+        for key, val in metadata.items():
+            if val:
+                cmd.extend(["-metadata", f"{key}={val}"])
     cmd.extend(["-movflags", "+faststart", str(remux_part)])
 
     try:
@@ -272,6 +329,115 @@ def normalize_to_faststart(
         remux_part.unlink(missing_ok=True)
 
 
+def _format_fcpxml_duration(seconds: float) -> str:
+    dur_frac = Fraction(max(seconds, 0.001)).limit_denominator(1000)
+    if dur_frac.denominator == 1:
+        return f"{dur_frac.numerator}s"
+    return f"{dur_frac.numerator}/{dur_frac.denominator}s"
+
+
+def build_fcpxml(
+    media_path: Path,
+    media_info: MediaInfo,
+    vehicle: str,
+    created_at: str,
+    camera: str = "all",
+    note: str | None = None,
+) -> str:
+    """Build an FCPXML v1.10 clip/marker sidecar for direct NLE import."""
+    resolved_media = Path(media_path).resolve()
+    stem = resolved_media.stem
+    media_uri = resolved_media.as_uri()
+
+    fps_val = media_info.fps if media_info.fps > 0 else 30.0
+    fps_frac = Fraction(fps_val).limit_denominator(1001)
+    frame_dur = Fraction(fps_frac.denominator, fps_frac.numerator)
+    frame_dur_str = f"{frame_dur.numerator}/{frame_dur.denominator}s"
+    dur_str = _format_fcpxml_duration(media_info.duration_seconds)
+
+    audio_attrs = ['hasAudio="1"', 'audioSources="1"'] if media_info.has_audio else ['hasAudio="0"']
+    if media_info.has_audio:
+        if media_info.audio_channels is not None and media_info.audio_channels > 0:
+            audio_attrs.append(f'audioChannels={quoteattr(str(media_info.audio_channels))}')
+        if media_info.audio_sample_rate is not None:
+            mapped_rate = _FCPXML_AUDIO_RATE_MAP.get(media_info.audio_sample_rate)
+            if mapped_rate is not None:
+                audio_attrs.append(f'audioRate={quoteattr(mapped_rate)}')
+    audio_attr_str = " ".join(audio_attrs)
+
+    note_clean = note.strip() if note else ""
+    marker_title = f"Live-Cam ({camera}): {note_clean[:60]}" if note_clean else f"Live-Cam ({camera})"
+    marker_note = note_clean if note_clean else f"Captured {created_at}"
+
+    keywords = [
+        f'            <keyword start="0s" duration={quoteattr(dur_str)} value={quoteattr(vehicle)}/>',
+        f'            <keyword start="0s" duration={quoteattr(dur_str)} value={quoteattr(f"camera:{camera}")}/>',
+    ]
+    if note_clean:
+        keywords.append(
+            f'            <keyword start="0s" duration={quoteattr(dur_str)} value="note"/>'
+        )
+    keywords_block = "\n".join(keywords)
+
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        "<!DOCTYPE fcpxml>",
+        '<fcpxml version="1.10">',
+        "  <resources>",
+        (
+            f'    <format id="r1" name="FFVideoFormatRateUndefined" '
+            f'frameDuration={quoteattr(frame_dur_str)} '
+            f'width={quoteattr(str(media_info.width))} '
+            f'height={quoteattr(str(media_info.height))}/>'
+        ),
+        (
+            f'    <asset id="r2" name={quoteattr(stem)} start="0s" '
+            f'duration={quoteattr(dur_str)} hasVideo="1" {audio_attr_str} format="r1">'
+        ),
+        f'      <media-rep kind="original-media" src={quoteattr(media_uri)}/>',
+        "    </asset>",
+        "  </resources>",
+        "  <library>",
+        f'    <event name={quoteattr(f"Tesla Live-Cam - {vehicle}")}>',
+        f'      <project name={quoteattr(stem)}>',
+        f'        <sequence format="r1" duration={quoteattr(dur_str)} tcStart="0s" tcFormat="NDF">',
+        "          <spine>",
+        (
+            f'            <asset-clip ref="r2" offset="0s" name={quoteattr(stem)} '
+            f'duration={quoteattr(dur_str)} start="0s" tcFormat="NDF">'
+        ),
+        (
+            f'              <marker start="0s" duration={quoteattr(frame_dur_str)} '
+            f'value={quoteattr(marker_title)} note={quoteattr(marker_note)}/>'
+        ),
+        keywords_block,
+        "            </asset-clip>",
+        "          </spine>",
+        "        </sequence>",
+        "      </project>",
+        "    </event>",
+        "  </library>",
+        "</fcpxml>",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def write_fcpxml(fcpxml_path: Path, content: str) -> None:
+    """Atomically write an FCPXML sidecar using temp file + fsync + os.replace."""
+    target = Path(fcpxml_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(f"{target.name}.tmp")
+    try:
+        with tmp_path.open("w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 def write_sidecar(sidecar_path: Path, payload: dict[str, Any]) -> None:
     """Atomically write a JSON sidecar using temp file + fsync + os.replace."""
     target = Path(sidecar_path)
@@ -288,7 +454,7 @@ def write_sidecar(sidecar_path: Path, payload: dict[str, Any]) -> None:
         tmp_path.unlink(missing_ok=True)
 
 
-def update_sidecar_from_job(job: JobRecord) -> None:
+def update_sidecar_from_job(job: JobRecord, fcpxml_remote_uri: str | None = None) -> None:
     """Read-merge-write job upload state into an existing JSON sidecar (no-op if missing)."""
     sidecar = Path(job.sidecar_path)
     if not sidecar.is_file():
@@ -314,6 +480,12 @@ def update_sidecar_from_job(job: JobRecord) -> None:
             "remote_uri": job.remote_uri,
             "uploaded_at": job.uploaded_at,
             "nb_frames": job.nb_frames,
+            "camera": job.camera,
+            "fcpxml_path": job.fcpxml_path,
         }
     )
+    if fcpxml_remote_uri is not None:
+        merged["fcpxml_remote_uri"] = fcpxml_remote_uri
+    elif "fcpxml_remote_uri" not in merged:
+        merged["fcpxml_remote_uri"] = None
     write_sidecar(sidecar, merged)

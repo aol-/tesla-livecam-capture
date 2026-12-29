@@ -85,7 +85,9 @@ CREATE TABLE IF NOT EXISTS jobs (
     remote_id TEXT,
     remote_uri TEXT,
     uploaded_at TEXT,
-    note TEXT
+    note TEXT,
+    camera TEXT NOT NULL DEFAULT 'all',
+    fcpxml_path TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_status_retry ON jobs(status, next_retry_at);
 """
@@ -107,19 +109,40 @@ class JobQueue:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._closed = False
+        self._conn: sqlite3.Connection | None = None
         try:
-            self._conn = sqlite3.connect(
+            conn = sqlite3.connect(
                 str(self.db_path),
                 timeout=5.0,
                 isolation_level=None,
                 check_same_thread=False,
             )
-            self._conn.row_factory = sqlite3.Row
-            self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.execute("PRAGMA synchronous=NORMAL;")
-            self._conn.execute("PRAGMA busy_timeout=5000;")
-            self._conn.executescript(_SCHEMA_SQL)
+            self._conn = conn
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=5000;")
+            with flock_guard(self.db_path.with_suffix(".init.lock")):
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute("PRAGMA synchronous=NORMAL;")
+                conn.executescript(_SCHEMA_SQL)
+                existing_cols = {
+                    str(row["name"])
+                    for row in conn.execute("PRAGMA table_info(jobs)").fetchall()
+                }
+                if "camera" not in existing_cols:
+                    conn.execute(
+                        "ALTER TABLE jobs ADD COLUMN camera TEXT NOT NULL DEFAULT 'all'"
+                    )
+                if "fcpxml_path" not in existing_cols:
+                    conn.execute(
+                        "ALTER TABLE jobs ADD COLUMN fcpxml_path TEXT"
+                    )
         except sqlite3.Error as exc:
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except sqlite3.Error:
+                    pass
+                self._conn = None
             raise QueueError(f"Failed to initialize SQLite queue at {self.db_path}: {exc}") from exc
 
     def _ensure_open(self) -> None:
@@ -172,6 +195,9 @@ class JobQueue:
         created_at = capture_result.created_at or now_iso
         media = capture_result.media_info
 
+        camera = capture_result.camera or "all"
+        fcpxml_path = str(capture_result.fcpxml_path) if capture_result.fcpxml_path else None
+
         with self._begin_immediate() as conn:
             conn.execute(
                 """
@@ -180,13 +206,15 @@ class JobQueue:
                     local_path, sidecar_path, filename, sha256, size_bytes,
                     duration_seconds, width, height, codec, fps, nb_frames,
                     status, backend, attempt_count, max_attempts,
-                    next_retry_at, last_error, remote_id, remote_uri, uploaded_at, note
+                    next_retry_at, last_error, remote_id, remote_uri, uploaded_at, note,
+                    camera, fcpxml_path
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?, ?,
                     ?, ?, 0, ?,
-                    NULL, NULL, NULL, NULL, NULL, ?
+                    NULL, NULL, NULL, NULL, NULL, ?,
+                    ?, ?
                 )
                 """,
                 (
@@ -211,6 +239,8 @@ class JobQueue:
                     backend,
                     max_attempts,
                     capture_result.note,
+                    camera,
+                    fcpxml_path,
                 ),
             )
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()

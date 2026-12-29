@@ -1,6 +1,6 @@
 # Setup Guide: 2026 Model Y, Capture Adapters, Storage & Daily Triggers
 
-This guide covers all one-time vehicle, account, phone, storage, and desktop/daemon setup steps required to run `tesla-livecam` every day with a **2026 Model Y**.
+This guide covers all one-time vehicle, account, phone, NLE editing, storage, webhook reminder, and desktop/daemon setup steps required to run `tesla-livecam` (`v0.2.0`) every day with a **2026 Model Y**.
 
 ---
 
@@ -25,7 +25,9 @@ Edit `~/.config/tesla-livecam/config.toml` (created by `tesla-livecam init`).
 
 ### Option A: Android Phone via ADB (`adapter = "adb"`) — Recommended
 
-Uses Android's built-in `screenrecord` over USB or Wireless ADB (`exec-out` streams directly to disk with zero phone storage residue; `pull` records to a unique temporary file on `/sdcard` and always removes it in `finally`).
+Uses Android's built-in `screenrecord` over USB or Wireless ADB. As of `v0.2.0`, `method = "pull"` is the **default** because Android's on-device `MPEG4Writer` preserves variable-frame-rate (VFR) presentation timestamps accurately on WebRTC Live-Cam feeds (whereas raw Annex-B `exec-out` can play back sped up when muxed). `pull` records to a unique temporary file on `/sdcard` and always removes it in a `finally` cleanup block; `exec-out` remains supported if explicitly configured.
+
+You can also enable `launch_tesla_app = true` so `tesla-livecam` automatically foregrounds `com.teslamotors.tesla` via ADB before `screenrecord` starts.
 
 1. **Install ADB on Linux**:
    ```bash
@@ -54,13 +56,15 @@ Uses Android's built-in `screenrecord` over USB or Wireless ADB (`exec-out` stre
    [capture]
    adapter = "adb"
    duration_seconds = 15       # Android screenrecord hard limit: 1..180 seconds
+   keep_audio = true           # Preserve audio (AAC 128k) when present; safe on video-only inputs
    # Optional crop/rotate if phone UI bars or portrait orientation need cleanup:
    # video_filter = "crop=1920:1080:0:0"
 
    [capture.adb]
    adb_bin = "adb"
    serial = ""                 # Required only if >1 ADB device is connected
-   method = "exec-out"         # "exec-out" (streaming) or "pull"
+   method = "pull"             # "pull" (default, accurate VFR timestamps) | "exec-out"
+   launch_tesla_app = false    # Set true to auto-foreground com.teslamotors.tesla before capture
    bit_rate = 8000000
    size = ""                   # Optional e.g. "1280x720"
    ```
@@ -69,12 +73,13 @@ Uses Android's built-in `screenrecord` over USB or Wireless ADB (`exec-out` stre
 
 ### Option B: Local Stream / WebRTC Bridge / Capture Card (`adapter = "stream"`)
 
-Use `stream` if you feed the Tesla Live-Cam view into a local RTSP/HTTP/HLS stream (for example via `go2rtc`, an HDMI USB capture card at `/dev/video0`, or an IP stream):
+Use `stream` if you feed the Tesla Live-Cam view into a local RTSP/HTTP/HLS stream (for example via `go2rtc`, an HDMI USB capture card at `/dev/video0`, or an IP stream). When `capture.keep_audio = true` (default), `tesla-livecam` maps optional audio (`-map 0:v:0 -map 0:a?`) and encodes AAC 128k while succeeding cleanly on video-only streams:
 
 ```toml
 [capture]
 adapter = "stream"
 duration_seconds = 30
+keep_audio = true
 
 [capture.stream]
 url = "rtsp://127.0.0.1:8554/tesla-livecam"   # or "/dev/video0"
@@ -101,16 +106,27 @@ Available placeholders: `{output_path}`, `{duration}`, `{vehicle}`, `{timestamp}
 
 ---
 
-## 3. Storage Backend Setup
+## 3. Audio, Camera Angles & FCPXML v1.10 NLE Workflow
+
+Every capture automatically packages NLE-ready metadata:
+- **Audio Preservation (`capture.keep_audio = true`)**: Preserves Live-Cam / ambient / voice audio as AAC `128k` while succeeding cleanly if the source has no audio track. Set `keep_audio = false` to strip audio (`-an`).
+- **MP4 Container Metadata**: Embeds standard `title`, `artist` (`general.vehicle`), `creation_time`, and `comment` (`camera=...; adapter=...; note=...`) tags directly into the `.mp4` so DaVinci Resolve, Kdenlive, Premiere Pro, and Final Cut Pro populate Media Pool columns automatically.
+- **Camera Angle Tag (`--camera`)**: Tag captures with `--camera` on the CLI or `"camera"` in `POST /trigger` (presets: `all`, `front`, `rear`, `left_pillar`, `right_pillar`, `cabin`, default `"all"`).
+- **FCPXML v1.10 Sidecar (`storage.generate_fcpxml = true`)**: Writes a companion `<stem>.fcpxml` clip + marker + keyword XML alongside the `.mp4` and `.json`, and uploads it when `storage.upload_sidecar = true`. Import the `.fcpxml` directly into DaVinci Resolve / Final Cut Pro / Premiere Pro to bring in the clip with vehicle, camera angle, and scene note markers intact.
+
+---
+
+## 4. Storage Backend Setup
 
 ### Option A: Local Editing Folder or Mounted NAS (`backend = "local_dir"` — Default)
 
-Atomically writes `.mp4` and `.json` sidecars via `.part.<pid>.tmp` + `fsync()` + SHA-256 verification + `os.replace()` so your NLE never reads a half-written file:
+Atomically writes `.mp4`, `.json`, and `.fcpxml` sidecars via `.part.<pid>.tmp` + `fsync()` + SHA-256 verification + `os.replace()` so your NLE never reads a half-written file:
 
 ```toml
 [storage]
 backend = "local_dir"
 upload_sidecar = true
+generate_fcpxml = true
 
 [storage.local_dir]
 dest_dir = "~/Videos/tesla-livecam-edit"   # or e.g. "/mnt/nas/Tesla/LiveCam"
@@ -131,6 +147,7 @@ Uses the `gdrive` CLI (`gdrive mutate upload <file> [--parent <folder_id>] --jso
    [storage]
    backend = "gdrive"
    upload_sidecar = true
+   generate_fcpxml = true
 
    [storage.gdrive]
    gdrive_bin = "gdrive"
@@ -141,7 +158,7 @@ Uses the `gdrive` CLI (`gdrive mutate upload <file> [--parent <folder_id>] --jso
 
 ### Option C: HTTP / WebDAV / Presigned URL (`backend = "http"`)
 
-Streams the `.mp4` over HTTP `PUT` or `POST` using `Content-Length` and optional `Authorization: Bearer <token>`:
+Streams the `.mp4` (and `.json` / `.fcpxml` best-effort when `upload_sidecar = true`) over HTTP `PUT` or `POST` using `Content-Length` and optional `Authorization: Bearer <token>`:
 
 ```toml
 [storage]
@@ -149,6 +166,7 @@ backend = "http"
 # IMPORTANT: Set upload_sidecar = false when uploading to single-object presigned URLs
 # (such as S3/R2/GCS presigned PUT URLs) that only authorize a single object key.
 upload_sidecar = true
+generate_fcpxml = true
 
 [storage.http]
 url = "https://nas.example.local/webdav/tesla-livecam/{filename}"
@@ -158,7 +176,7 @@ timeout_seconds = 120
 expected_statuses = [200, 201, 204]
 ```
 
-If `{filename}` is omitted from `storage.http.url`, `tesla-livecam` appends `/{filename}` to the URL path. When `upload_sidecar = true`, the `.json` sidecar is uploaded best-effort after the `.mp4` succeeds.
+If `{filename}` is omitted from `storage.http.url`, `tesla-livecam` appends `/{filename}` to the URL path. When `upload_sidecar = true`, `.json` (`application/json`) and `.fcpxml` (`application/xml; charset=utf-8`) are uploaded best-effort after the `.mp4` succeeds.
 
 ### Option D: `rclone` / `scp` / Custom Command (`backend = "command"`)
 
@@ -171,11 +189,27 @@ argv = ["rclone", "copyto", "{file_path}", "gdrive:Tesla/LiveCam/{filename}"]
 timeout_seconds = 300
 ```
 
-Available placeholders: `{file_path}`, `{filename}`, `{sidecar_path}`, `{sha256}`, `{vehicle}`.
+Available placeholders: `{file_path}`, `{filename}`, `{sidecar_path}`, `{fcpxml_path}`, `{camera}`, `{sha256}`, `{vehicle}`.
 
 ---
 
-## 4. One-Action Daily Triggers
+## 5. Once-Daily Prerequisite Reminders & Webhook Alerts
+
+`tesla-livecam serve` and `tesla-livecam retry` automatically check manual setup prerequisites (e.g., whether `capture.adapter` is still `"fixture"`, `adb` is missing/unauthorized, or `gdrive` is unauthenticated) and persist state in `<state_dir>/prereq_reminders.json`:
+- **Throttled**: Sends at most **one alert every 24 hours** while prerequisites remain pending.
+- **Auto-suppressed + Cleared Confirmation**: Stops reminding as soon as all prerequisites pass, and emits a one-time `"Tesla Live-Cam Ready"` alert on transition from pending to ready.
+
+To receive alerts in Discord or Slack in addition to `notify-send`, configure `general.webhook_url` (or `export TESLA_LIVECAM_WEBHOOK_URL="..."`):
+
+```toml
+[general]
+notify = true
+webhook_url = "https://discord.com/api/webhooks/..."   # or Slack incoming webhook URL
+```
+
+---
+
+## 6. One-Action Daily Triggers & One-Tap Web Control Deck
 
 ### Desktop Launcher & GNOME Custom Keyboard Shortcut
 
@@ -190,9 +224,9 @@ Available placeholders: `{file_path}`, `{filename}`, `{sidecar_path}`, `{sha256}
 
 When `general.notify = true`, `notify-send` displays a toast on completion or if an upload is queued for automatic retry.
 
-### Background HTTP Server & Retry Timer (`systemd --user`)
+### Background HTTP Server, One-Tap Web Control Deck & Retry Timer (`systemd --user`)
 
-Run `tesla-livecam serve` in the background so your phone or desktop can trigger captures over HTTP, and enable the periodic retry catch-up timer:
+Run `tesla-livecam serve` in the background so your phone or desktop can open the **One-Tap Live-Cam Studio** Web UI at `http://<host>:8787/` (supports **Add to Home Screen** via `/manifest.webmanifest`, one-tap capture presets, camera angle selection, readiness status, one-tap retry, and Range-scrubbable `<video>` previews) and enable the periodic retry catch-up timer:
 
 ```bash
 mkdir -p ~/.config/systemd/user
@@ -220,19 +254,19 @@ journalctl --user -u tesla-livecam.service -f
    auth_token = "replace-with-a-random-secret-token"
    retry_interval_seconds = 60
    ```
-2. Create an iOS Shortcut or Android Tasker HTTP Request action:
+2. Either open `http://<your-linux-host>:8787/` in your phone browser (enter the bearer token once; stored in `sessionStorage`, and add to Home Screen), **or** create an iOS Shortcut / Android Tasker HTTP Request action:
    - **Method**: `POST`
    - **URL**: `http://<your-linux-host>:8787/trigger`
    - **Headers**:
      - `Authorization: Bearer replace-with-a-random-secret-token`
      - `Content-Type: application/json`
-   - **Body**: `{"duration": 20, "async": true}`
+   - **Body**: `{"duration": 20, "camera": "front", "async": true}`
 
-Use `"async": true` for instant `202 Accepted` feedback on your phone while the Linux host completes capture, normalization, validation, and auto-upload in the background.
+Use `"async": true` for instant `202 Accepted` feedback on your phone while the Linux host completes capture, normalization, validation, FCPXML packaging, and auto-upload in the background.
 
 ---
 
-## 5. Troubleshooting
+## 7. Troubleshooting
 
 Run `tesla-livecam doctor` anytime to diagnose issues:
 - **`ffmpeg`/`ffprobe` not found**: Install `ffmpeg` or set `capture.ffmpeg_bin` / `capture.ffprobe_bin`.

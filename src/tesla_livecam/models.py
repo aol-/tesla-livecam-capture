@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal
+
+from tesla_livecam.errors import ConfigError
 
 
 class JobStatus(StrEnum):
@@ -21,6 +24,33 @@ class JobStatus(StrEnum):
 
 
 VALID_JOB_STATUSES: tuple[str, ...] = tuple(status.value for status in JobStatus)
+
+CAMERA_ANGLE_PRESETS: tuple[str, ...] = (
+    "all",
+    "front",
+    "rear",
+    "left_pillar",
+    "right_pillar",
+    "cabin",
+)
+CAMERA_TAG_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def normalize_camera_name(raw: str | None) -> str:
+    """Normalize and validate an optional camera angle tag."""
+    if raw is None:
+        return "all"
+    if not isinstance(raw, str):
+        raise ConfigError(f"Camera angle must be a string (got {type(raw).__name__})")
+    cleaned = raw.strip()
+    if not cleaned:
+        return "all"
+    if not CAMERA_TAG_RE.fullmatch(cleaned):
+        raise ConfigError(
+            "Camera angle must match ^[A-Za-z0-9_-]{1,64}$ "
+            f"(got {cleaned!r}; presets: {', '.join(CAMERA_ANGLE_PRESETS)})"
+        )
+    return cleaned
 
 
 def format_iso_utc(dt: datetime) -> str:
@@ -58,6 +88,10 @@ class MediaInfo:
     codec: str
     fps: float
     nb_frames: int
+    has_audio: bool = False
+    audio_codec: str | None = None
+    audio_sample_rate: int | None = None
+    audio_channels: int | None = None
 
 
 @dataclass(slots=True)
@@ -72,6 +106,8 @@ class CaptureResult:
     vehicle: str
     created_at: str
     note: str | None = None
+    camera: str = "all"
+    fcpxml_path: Path | None = None
 
 
 @dataclass(slots=True)
@@ -84,6 +120,7 @@ class UploadResult:
     uploaded_at: str
     bytes_uploaded: int
     sidecar_remote_uri: str | None = None
+    fcpxml_remote_uri: str | None = None
 
 
 @dataclass(slots=True)
@@ -117,6 +154,8 @@ class JobRecord:
     remote_uri: str | None
     uploaded_at: str | None
     note: str | None
+    camera: str = "all"
+    fcpxml_path: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the job record to a plain JSON-friendly dictionary."""
@@ -125,6 +164,10 @@ class JobRecord:
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> JobRecord:
         """Construct a JobRecord from a sqlite3.Row."""
+        keys = set(row.keys())
+        raw_camera = row["camera"] if "camera" in keys else None
+        camera = str(raw_camera) if raw_camera is not None and str(raw_camera).strip() else "all"
+        fcpxml_path = row["fcpxml_path"] if "fcpxml_path" in keys else None
         return cls(
             id=str(row["id"]),
             created_at=str(row["created_at"]),
@@ -153,6 +196,8 @@ class JobRecord:
             remote_uri=row["remote_uri"],
             uploaded_at=row["uploaded_at"],
             note=row["note"],
+            camera=camera,
+            fcpxml_path=str(fcpxml_path) if fcpxml_path is not None else None,
         )
 
 

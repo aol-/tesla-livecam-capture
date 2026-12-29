@@ -251,6 +251,27 @@ class TestCLI(unittest.TestCase):
         )
         self.assertEqual(rc_bad_adapter, 2)
 
+        rc_bad_cam, _, _ = _run_cli(
+            ["--config", str(cfg_path), "--json", "capture", "--camera", "../bad"],
+            env,
+        )
+        self.assertEqual(rc_bad_cam, 2)
+
+    def test_cli_capture_camera_front_success(self) -> None:
+        env = self._base_env()
+        cfg_path = self._write_test_config()
+        rc, stdout, _ = _run_cli(
+            ["--config", str(cfg_path), "--json", "capture", "--duration", "1", "--camera", "front"],
+            env,
+        )
+        self.assertEqual(rc, 0)
+        data = json.loads(stdout)
+        self.assertTrue(data["capture_ok"])
+        self.assertTrue(data["upload_ok"])
+        self.assertEqual(data["job"]["camera"], "front")
+        self.assertIsNotNone(data["job"]["fcpxml_path"])
+        self.assertTrue(Path(data["job"]["fcpxml_path"]).exists())
+
 
 class _AlwaysFailStorage:
     name = "always_fail"
@@ -305,6 +326,7 @@ class TestLivecamHTTPServer(unittest.TestCase):
             self.assertEqual(health["status"], "ok")
             self.assertEqual(health["capture_adapter"], "fixture")
             self.assertEqual(health["storage_backend"], "local_dir")
+            self.assertTrue(health["auth_required"])
 
             # Auth 401 when missing or invalid token
             st_no_auth, _ = _http_request(f"{base_url}/trigger", method="POST", body=b"{}")
@@ -476,6 +498,179 @@ class TestLivecamHTTPServer(unittest.TestCase):
                 self.assertEqual(st_big, 413)
             finally:
                 conn_chunk_big.close()
+        finally:
+            server.shutdown()
+            server.close()
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+
+    def test_web_ui_manifest_readiness_trigger_camera_and_range_media_streaming(self) -> None:
+        cfg = self._make_config(auth_token="secret-token")
+        pipeline = LivecamPipeline(cfg)
+        server = LivecamHTTPServer(cfg, pipeline=pipeline)
+        port = server.server_address[1]
+        base_url = f"http://127.0.0.1:{port}"
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # 1) GET / -> 200 HTML with manifest link & controls
+            with urllib.request.urlopen(f"{base_url}/", timeout=15) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("text/html", resp.headers.get("Content-Type", ""))
+                self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
+                self.assertEqual(resp.headers.get("Referrer-Policy"), "no-referrer")
+                html_text = resp.read().decode("utf-8")
+            self.assertIn('<link rel="manifest" href="/manifest.webmanifest">', html_text)
+            self.assertIn("/trigger", html_text)
+            self.assertIn("/readiness", html_text)
+            self.assertIn("left_pillar", html_text)
+
+            # 2) GET /manifest.webmanifest -> 200 valid manifest JSON
+            with urllib.request.urlopen(f"{base_url}/manifest.webmanifest", timeout=15) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("application/manifest+json", resp.headers.get("Content-Type", ""))
+                manifest = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(manifest["name"], "Tesla Live-Cam Studio")
+            self.assertEqual(manifest["start_url"], "/")
+            self.assertEqual(manifest["display"], "standalone")
+
+            # 3) GET /readiness -> ready=False on fixture adapter with actionable issue
+            st_ready, readiness = _http_request(f"{base_url}/readiness")
+            self.assertEqual(st_ready, 200)
+            self.assertFalse(readiness["ready"])
+            self.assertGreaterEqual(len(readiness["issues"]), 1)
+            self.assertEqual(readiness["adapter"], "fixture")
+
+            # 4) POST /trigger with valid camera and invalid camera
+            auth_bearer = {"Authorization": "Bearer secret-token"}
+            st_bad_cam, _ = _http_request(
+                f"{base_url}/trigger",
+                method="POST",
+                body=json.dumps({"duration": 1, "camera": "../escape"}).encode("utf-8"),
+                headers=auth_bearer,
+            )
+            self.assertEqual(st_bad_cam, 400)
+
+            st_trig, trig = _http_request(
+                f"{base_url}/trigger",
+                method="POST",
+                body=json.dumps({"duration": 1, "camera": "front", "note": "ui-cam"}).encode("utf-8"),
+                headers=auth_bearer,
+            )
+            self.assertEqual(st_trig, 201)
+            job_id = trig["job"]["id"]
+            self.assertEqual(trig["job"]["camera"], "front")
+            mp4_bytes = Path(trig["job"]["local_path"]).read_bytes()
+            total_len = len(mp4_bytes)
+            self.assertGreater(total_len, 200)
+
+            # 5) Auth runs BEFORE DB/filesystem lookup on /media/<id> (missing ID without token -> 401, not 404)
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+            try:
+                conn.request("GET", "/media/nonexistent-id")
+                r_unauth_missing = conn.getresponse()
+                r_unauth_missing.read()
+                self.assertEqual(r_unauth_missing.status, 401)
+            finally:
+                conn.close()
+
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+            try:
+                conn.request("GET", f"/media/{job_id}?token=wrong")
+                r_bad_q = conn.getresponse()
+                r_bad_q.read()
+                self.assertEqual(r_bad_q.status, 401)
+            finally:
+                conn.close()
+
+            # 6) Full GET /media/<job_id> via ?token=... and HEAD /media/<job_id> via Authorization: Bearer
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+            try:
+                conn.request("GET", f"/media/{job_id}?token=secret-token")
+                r_full = conn.getresponse()
+                body_full = r_full.read()
+                self.assertEqual(r_full.status, 200)
+                self.assertEqual(r_full.getheader("Content-Type"), "video/mp4")
+                self.assertEqual(r_full.getheader("Accept-Ranges"), "bytes")
+                self.assertEqual(int(r_full.getheader("Content-Length") or "0"), total_len)
+                self.assertEqual(body_full, mp4_bytes)
+
+                conn.request("HEAD", f"/media/{job_id}", headers=auth_bearer)
+                r_head = conn.getresponse()
+                body_head = r_head.read()
+                self.assertEqual(r_head.status, 200)
+                self.assertEqual(int(r_head.getheader("Content-Length") or "0"), total_len)
+                self.assertEqual(body_head, b"")
+
+                conn.request("HEAD", "/health")
+                r_head_h = conn.getresponse()
+                self.assertEqual(r_head_h.status, 200)
+                self.assertEqual(r_head_h.read(), b"")
+
+                conn.request("HEAD", "/does-not-exist")
+                r_head_404 = conn.getresponse()
+                r_head_404.read()
+                self.assertEqual(r_head_404.status, 404)
+
+                # 7) Range: bytes=0-99 -> 206 Partial Content
+                conn.request("GET", f"/media/{job_id}", headers={**auth_bearer, "Range": "bytes=0-99"})
+                r_p1 = conn.getresponse()
+                b_p1 = r_p1.read()
+                self.assertEqual(r_p1.status, 206)
+                self.assertEqual(r_p1.getheader("Content-Range"), f"bytes 0-99/{total_len}")
+                self.assertEqual(int(r_p1.getheader("Content-Length") or "0"), 100)
+                self.assertEqual(b_p1, mp4_bytes[:100])
+
+                # 8) Suffix Range: bytes=-64 -> 206 Partial Content
+                conn.request("GET", f"/media/{job_id}", headers={**auth_bearer, "Range": "bytes=-64"})
+                r_p2 = conn.getresponse()
+                b_p2 = r_p2.read()
+                self.assertEqual(r_p2.status, 206)
+                self.assertEqual(
+                    r_p2.getheader("Content-Range"),
+                    f"bytes {total_len - 64}-{total_len - 1}/{total_len}",
+                )
+                self.assertEqual(b_p2, mp4_bytes[-64:])
+
+                # 9) Invalid / malformed Range headers -> 416 Range Not Satisfiable
+                for bad_range in (
+                    "bytes=10-5",
+                    "bytes=abc-def",
+                    "bytes=-",
+                    "bytes=0-1,2-3",
+                    "items=0-10",
+                    f"bytes={total_len + 100}-",
+                ):
+                    with self.subTest(bad_range=bad_range):
+                        conn.request(
+                            "GET",
+                            f"/media/{job_id}",
+                            headers={**auth_bearer, "Range": bad_range},
+                        )
+                        r_416 = conn.getresponse()
+                        r_416.read()
+                        self.assertEqual(r_416.status, 416)
+                        self.assertEqual(r_416.getheader("Content-Range"), f"bytes */{total_len}")
+            finally:
+                conn.close()
+
+            # 10) Path traversal / outside recordings_dir & state_dir -> 403 Forbidden
+            outside_mp4 = self.tmp_dir / "outside" / "escape.mp4"
+            outside_mp4.parent.mkdir(parents=True, exist_ok=True)
+            outside_mp4.write_bytes(b"outside-mp4")
+            with pipeline.queue._begin_immediate() as db_conn:  # noqa: SLF001
+                db_conn.execute(
+                    "UPDATE jobs SET local_path = ? WHERE id = ?",
+                    (str(outside_mp4), job_id),
+                )
+            conn_out = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+            try:
+                conn_out.request("GET", f"/media/{job_id}", headers=auth_bearer)
+                r_403 = conn_out.getresponse()
+                r_403.read()
+                self.assertEqual(r_403.status, 403)
+            finally:
+                conn_out.close()
         finally:
             server.shutdown()
             server.close()

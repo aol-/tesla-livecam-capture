@@ -28,10 +28,13 @@ from tesla_livecam.errors import (
     TeslaLivecamError,
     UploadError,
 )
-from tesla_livecam.models import VALID_JOB_STATUSES
+from tesla_livecam.models import CAMERA_ANGLE_PRESETS, VALID_JOB_STATUSES, normalize_camera_name
 from tesla_livecam.pipeline import LivecamPipeline
 from tesla_livecam.queue import JobQueue
+from tesla_livecam.reminders import check_and_notify_prerequisites
 from tesla_livecam.server import VALID_CAPTURE_ADAPTERS, run_server
+
+logger = logging.getLogger(__name__)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -89,6 +92,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_capture.add_argument("--adapter", default=None, help="Override capture adapter")
     p_capture.add_argument("--duration", type=int, default=None, help="Override capture duration (seconds)")
+    p_capture.add_argument(
+        "--camera",
+        default=None,
+        help=f"Optional camera angle tag (presets: {', '.join(CAMERA_ANGLE_PRESETS)}; default: all)",
+    )
     p_capture.add_argument("--note", default=None, help="Optional metadata note for this recording")
     p_capture.add_argument(
         "--no-upload",
@@ -142,6 +150,8 @@ def _validate_cli_args(args: argparse.Namespace) -> None:
             raise ConfigError(
                 f"Invalid --adapter {args.adapter!r}; expected one of {VALID_CAPTURE_ADAPTERS}"
             )
+        if args.camera is not None:
+            normalize_camera_name(args.camera)
     elif cmd == "status":
         if args.status is not None and args.status not in VALID_JOB_STATUSES:
             raise ConfigError(
@@ -234,6 +244,7 @@ def _handle_capture(args: argparse.Namespace) -> int:
             duration_override=args.duration,
             note=args.note,
             no_upload=args.no_upload,
+            camera=args.camera,
         )
 
     if args.no_upload:
@@ -256,8 +267,11 @@ def _handle_capture(args: argparse.Namespace) -> int:
         )
     else:
         print(f"Job ID:     {job.id}")
+        print(f"Camera:     {job.camera}")
         print(f"Local file: {job.local_path}")
         print(f"Sidecar:    {job.sidecar_path}")
+        if job.fcpxml_path:
+            print(f"FCPXML:     {job.fcpxml_path}")
         print(f"Status:     {job.status}")
         if job.remote_uri:
             print(f"Remote URI: {job.remote_uri}")
@@ -305,6 +319,11 @@ def _handle_retry(args: argparse.Namespace) -> int:
             include_failed=args.include_failed,
             job_id=args.job_id,
         )
+
+    try:
+        check_and_notify_prerequisites(config)
+    except Exception:
+        logger.debug("Prerequisite reminder check failed during retry", exc_info=True)
 
     exit_code = 0 if (summary.failed == 0 and summary.requeued == 0) else 4
     if args.json:

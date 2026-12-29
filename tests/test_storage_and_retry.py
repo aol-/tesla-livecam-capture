@@ -84,8 +84,14 @@ if mode == "bad_json":
     print("not json at all")
     sys.exit(0)
 
-is_json = sys.argv[-1].endswith(".json") or (len(sys.argv) >= 4 and sys.argv[3].endswith(".json"))
-print(json.dumps({"id": "gdrive-sidecar-123" if is_json else "gdrive-file-999"}))
+target_arg = sys.argv[-1]
+if target_arg.endswith(".json"):
+    file_id = "gdrive-sidecar-123"
+elif target_arg.endswith(".fcpxml"):
+    file_id = "gdrive-fcpxml-456"
+else:
+    file_id = "gdrive-file-999"
+print(json.dumps({"id": file_id}))
 sys.exit(0)
 '''
     script_path.write_text(script, encoding="utf-8")
@@ -100,7 +106,7 @@ class TestStorageBackends(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _make_config_and_job(self) -> tuple[object, JobRecord]:
+    def _make_config_and_job(self, *, generate_fcpxml: bool = True, camera: str = "all") -> tuple[object, JobRecord]:
         env = {
             k: v
             for k, v in os.environ.items()
@@ -117,8 +123,9 @@ class TestStorageBackends(unittest.TestCase):
         cfg.capture.resolution = "320x240"
         cfg.capture.fps = 10
         cfg.capture.duration_seconds = 1
+        cfg.storage.generate_fcpxml = generate_fcpxml
 
-        cap = capture_recording(cfg)
+        cap = capture_recording(cfg, camera=camera)
         with JobQueue(cfg.general.state_dir / "queue.db") as queue:
             job = queue.enqueue(cap, backend="local_dir", max_attempts=3)
         return cfg, job
@@ -130,16 +137,21 @@ class TestStorageBackends(unittest.TestCase):
 
         dest_mp4 = cfg.storage.local_dir.dest_dir / job.filename
         dest_json = dest_mp4.with_suffix(".json")
+        dest_fcpxml = dest_mp4.with_suffix(".fcpxml")
         self.assertTrue(dest_mp4.exists())
         self.assertTrue(dest_json.exists())
+        self.assertTrue(dest_fcpxml.exists())
         self.assertEqual(res.backend, "local_dir")
         self.assertEqual(res.remote_uri, str(dest_mp4))
+        self.assertEqual(res.fcpxml_remote_uri, str(dest_fcpxml))
         self.assertEqual(res.bytes_uploaded, job.size_bytes)
 
         src_sha = hashlib.sha256(Path(job.local_path).read_bytes()).hexdigest()
         dst_sha = hashlib.sha256(dest_mp4.read_bytes()).hexdigest()
         self.assertEqual(src_sha, job.sha256)
         self.assertEqual(dst_sha, src_sha)
+        assert job.fcpxml_path is not None
+        self.assertEqual(dest_fcpxml.read_bytes(), Path(job.fcpxml_path).read_bytes())
         self.assertEqual(list(cfg.storage.local_dir.dest_dir.glob("*.part*")), [])
 
     def test_local_dir_cleans_part_file_on_simulated_verification_failure(self) -> None:
@@ -178,14 +190,32 @@ class TestStorageBackends(unittest.TestCase):
             self.assertEqual(res.backend, "http")
             self.assertIn(job.filename, res.remote_uri)
             self.assertIsNotNone(res.sidecar_remote_uri)
+            self.assertIsNotNone(res.fcpxml_remote_uri)
 
             reqs = server.mock_state["requests"]  # type: ignore[attr-defined]
-            self.assertEqual(len(reqs), 2)
+            self.assertEqual(len(reqs), 3)
             self.assertEqual(reqs[0]["method"], "PUT")
             self.assertEqual(reqs[0]["path"], f"/uploads/{job.filename}")
             self.assertEqual(reqs[0]["authorization"], "Bearer tok-abc")
             self.assertEqual(reqs[0]["body"], Path(job.local_path).read_bytes())
             self.assertEqual(reqs[1]["path"], f"/uploads/{Path(job.sidecar_path).name}")
+            assert job.fcpxml_path is not None
+            self.assertEqual(reqs[2]["path"], f"/uploads/{Path(job.fcpxml_path).name}")
+            self.assertEqual(reqs[2]["content_type"], "application/xml; charset=utf-8")
+            self.assertEqual(reqs[2]["body"], Path(job.fcpxml_path).read_bytes())
+
+            # 1b) generate_fcpxml=False sends 2 requests (.mp4 and .json only)
+            server.mock_state["requests"].clear()  # type: ignore[attr-defined]
+            cfg_no_xml, job_no_xml = self._make_config_and_job(generate_fcpxml=False)
+            self.assertIsNone(job_no_xml.fcpxml_path)
+            cfg_no_xml.storage.backend = "http"
+            cfg_no_xml.storage.http.url = cfg.storage.http.url
+            cfg_no_xml.storage.http.method = "PUT"
+            cfg_no_xml.storage.http.bearer_token = "tok-abc"
+            cfg_no_xml.storage.upload_sidecar = True
+            res_no_xml = HttpStorageBackend(cfg_no_xml).upload(job_no_xml)
+            self.assertIsNone(res_no_xml.fcpxml_remote_uri)
+            self.assertEqual(len(server.mock_state["requests"]), 2)  # type: ignore[attr-defined]
 
             # 2) POST without {filename} placeholder + best-effort sidecar failure
             server.mock_state["requests"].clear()  # type: ignore[attr-defined]
@@ -227,6 +257,7 @@ class TestStorageBackends(unittest.TestCase):
             self.assertEqual(res.backend, "gdrive")
             self.assertEqual(res.remote_id, "gdrive-file-999")
             self.assertIsNotNone(res.sidecar_remote_uri)
+            self.assertEqual(res.fcpxml_remote_uri, "gdrive://gdrive-fcpxml-456")
 
             calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
             self.assertIn("--parent", calls[0])
@@ -244,21 +275,32 @@ class TestStorageBackends(unittest.TestCase):
             GDriveStorageBackend(cfg).upload(job)
 
     def test_command_storage_backend(self) -> None:
-        cfg, job = self._make_config_and_job()
+        cfg, job = self._make_config_and_job(camera="front")
         cfg.storage.backend = "command"
         dest_copy = self.tmp_dir / "cmd_dest" / job.filename
         dest_copy.parent.mkdir()
+        meta_out = self.tmp_dir / "cmd_dest" / "meta.json"
 
         cfg.storage.command.argv = [
             "python3",
             "-c",
-            "import shutil, sys; shutil.copyfile(sys.argv[1], sys.argv[2])",
+            (
+                "import json, shutil, sys; "
+                "shutil.copyfile(sys.argv[1], sys.argv[2]); "
+                "open(sys.argv[3], 'w').write(json.dumps({'fcpxml': sys.argv[4], 'camera': sys.argv[5]}))"
+            ),
             "{file_path}",
             str(dest_copy),
+            str(meta_out),
+            "{fcpxml_path}",
+            "{camera}",
         ]
         res = CommandStorageBackend(cfg).upload(job)
         self.assertEqual(res.backend, "command")
         self.assertEqual(dest_copy.read_bytes(), Path(job.local_path).read_bytes())
+        meta = json.loads(meta_out.read_text(encoding="utf-8"))
+        self.assertEqual(meta["fcpxml"], job.fcpxml_path)
+        self.assertEqual(meta["camera"], "front")
 
         cfg.storage.command.argv = ["echo", "{nonexistent_var}"]
         with self.assertRaises(ConfigError):
@@ -406,6 +448,40 @@ class TestLivecamPipelineAndRetry(unittest.TestCase):
             final_job = ok_pipe.queue.get_job(job.id)
             assert final_job is not None
             self.assertEqual(final_job.status, JobStatus.UPLOADED)
+
+    def test_delete_local_after_upload_cleans_fcpxml_only_on_success(self) -> None:
+        # Failure case with delete_local_after_upload=True must preserve .mp4, .json, and .fcpxml
+        cfg_fail = self._base_config()
+        cfg_fail.general.delete_local_after_upload = True
+        failing_backend = _RecordingFailingBackend("outage")
+        with LivecamPipeline(cfg_fail, storage_override=failing_backend) as pipe_fail:
+            job_fail = pipe_fail.capture_and_upload(camera="rear")
+        self.assertEqual(job_fail.status, JobStatus.PENDING_RETRY)
+        self.assertTrue(Path(job_fail.local_path).exists())
+        self.assertTrue(Path(job_fail.sidecar_path).exists())
+        assert job_fail.fcpxml_path is not None
+        self.assertTrue(Path(job_fail.fcpxml_path).exists())
+
+        # Success case with delete_local_after_upload=True cleans local .mp4, .json, and .fcpxml after copy
+        cfg_ok = self._base_config()
+        cfg_ok.general.delete_local_after_upload = True
+        with LivecamPipeline(cfg_ok) as pipe_ok:
+            job_ok = pipe_ok.capture_and_upload(camera="front", note="cleanup-ok")
+        self.assertEqual(job_ok.status, JobStatus.UPLOADED)
+        self.assertFalse(Path(job_ok.local_path).exists())
+        self.assertFalse(Path(job_ok.sidecar_path).exists())
+        assert job_ok.fcpxml_path is not None
+        self.assertFalse(Path(job_ok.fcpxml_path).exists())
+
+        dest_mp4 = cfg_ok.storage.local_dir.dest_dir / job_ok.filename
+        dest_fcpxml = dest_mp4.with_suffix(".fcpxml")
+        self.assertTrue(dest_mp4.exists())
+        self.assertTrue(dest_mp4.with_suffix(".json").exists())
+        self.assertTrue(dest_fcpxml.exists())
+        self.assertEqual(
+            hashlib.sha256(dest_mp4.read_bytes()).hexdigest(),
+            job_ok.sha256,
+        )
 
 
 if __name__ == "__main__":

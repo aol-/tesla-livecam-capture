@@ -19,10 +19,12 @@ from tesla_livecam.config import (
 )
 from tesla_livecam.errors import ConfigError, QueueError
 from tesla_livecam.models import (
+    CAMERA_ANGLE_PRESETS,
     CaptureResult,
     JobStatus,
     MediaInfo,
     UploadResult,
+    normalize_camera_name,
 )
 from tesla_livecam.queue import JobQueue, flock_guard
 
@@ -81,6 +83,11 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(cfg.general.vehicle_slug, "model-y")
         self.assertFalse(cfg.general.delete_local_after_upload)
         self.assertEqual(cfg.capture.adapter, "fixture")
+        self.assertEqual(cfg.capture.adb.method, "pull")
+        self.assertFalse(cfg.capture.adb.launch_tesla_app)
+        self.assertTrue(cfg.capture.keep_audio)
+        self.assertTrue(cfg.storage.generate_fcpxml)
+        self.assertEqual(cfg.general.webhook_url, "")
         self.assertEqual(cfg.storage.backend, "local_dir")
         self.assertFalse(cfg.config_file_exists)
         self.assertTrue(str(cfg.general.recordings_dir).startswith(str(self.tmp_dir / "home")))
@@ -151,6 +158,7 @@ class TestConfig(unittest.TestCase):
             "TESLA_LIVECAM_SERVER_HOST": "0.0.0.0",
             "TESLA_LIVECAM_SERVER_PORT": "9876",
             "TESLA_LIVECAM_SERVER_TOKEN": "srv-secret",
+            "TESLA_LIVECAM_WEBHOOK_URL": "https://discord.com/api/webhooks/123/abc",
         }
         with patch.dict(os.environ, self._clean_env(overrides), clear=True):
             cfg = load_config(cfg_path)
@@ -167,6 +175,7 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(cfg.server.host, "0.0.0.0")
         self.assertEqual(cfg.server.port, 9876)
         self.assertEqual(cfg.server.auth_token, "srv-secret")
+        self.assertEqual(cfg.general.webhook_url, "https://discord.com/api/webhooks/123/abc")
 
     def test_invalid_numeric_env_vars_raise_config_error(self) -> None:
         bad_cases = [
@@ -218,10 +227,13 @@ class TestConfig(unittest.TestCase):
             ('adapter = "fixture"', 'adapter = "unknown"'),
             ('backend = "local_dir"', 'backend = "s3"'),
             ('resolution = "1280x720"', 'resolution = "badres"'),
-            ('method = "exec-out"', 'method = "magic"'),
+            ('method = "pull"', 'method = "magic"'),
             ('method = "PUT"', 'method = "DELETE"'),
             ('max_attempts = 10', 'max_attempts = 0'),
             ('retry_max_seconds = 3600', 'retry_max_seconds = 5'),
+            ('webhook_url = ""', 'webhook_url = "ftp://invalid-scheme/hook"'),
+            ('webhook_url = ""', 'webhook_url = "not-a-url"'),
+            ('webhook_url = ""', 'webhook_url = "http:///missing-host"'),
         ]
         for old, new in mutations:
             with self.subTest(mutation=new):
@@ -230,6 +242,51 @@ class TestConfig(unittest.TestCase):
                 with patch.dict(os.environ, self._clean_env(), clear=True):
                     with self.assertRaises(ConfigError):
                         load_config(p)
+
+    def test_round2_render_config_and_camera_normalization(self) -> None:
+        with patch.dict(os.environ, self._clean_env(), clear=True):
+            cfg = load_config()
+        cfg.general.webhook_url = "https://hooks.example.test/abc"
+        cfg.capture.adb.launch_tesla_app = True
+        cfg.capture.keep_audio = False
+        cfg.storage.generate_fcpxml = False
+
+        rendered = render_default_config(cfg)
+        self.assertIn('webhook_url = "https://hooks.example.test/abc"', rendered)
+        self.assertIn("keep_audio = false", rendered)
+        self.assertIn('method = "pull"', rendered)
+        self.assertIn("launch_tesla_app = true", rendered)
+        self.assertIn("generate_fcpxml = false", rendered)
+
+        roundtrip_path = self.tmp_dir / "roundtrip.toml"
+        roundtrip_path.write_text(rendered, encoding="utf-8")
+        with patch.dict(os.environ, self._clean_env(), clear=True):
+            reloaded = load_config(roundtrip_path)
+        self.assertEqual(reloaded.general.webhook_url, "https://hooks.example.test/abc")
+        self.assertTrue(reloaded.capture.adb.launch_tesla_app)
+        self.assertFalse(reloaded.capture.keep_audio)
+        self.assertFalse(reloaded.storage.generate_fcpxml)
+
+        with patch.dict(
+            os.environ,
+            self._clean_env({"TESLA_LIVECAM_WEBHOOK_URL": "not-a-valid-url"}),
+            clear=True,
+        ):
+            with self.assertRaises(ConfigError):
+                load_config()
+
+        self.assertEqual(normalize_camera_name(None), "all")
+        self.assertEqual(normalize_camera_name(""), "all")
+        self.assertEqual(normalize_camera_name("   "), "all")
+        for preset in CAMERA_ANGLE_PRESETS:
+            with self.subTest(preset=preset):
+                self.assertEqual(normalize_camera_name(f" {preset} "), preset)
+        self.assertEqual(normalize_camera_name("bumper_cam-1"), "bumper_cam-1")
+
+        for bad_cam in (123, "../escape", "front cam", "cam<xml>", "a" * 65):
+            with self.subTest(bad_cam=bad_cam):
+                with self.assertRaises(ConfigError):
+                    normalize_camera_name(bad_cam)  # type: ignore[arg-type]
 
 
 class TestJobQueue(unittest.TestCase):
@@ -408,6 +465,188 @@ class TestJobQueue(unittest.TestCase):
             for t in threads:
                 t.join(timeout=5)
             self.assertEqual(claimed_ids, [j1.id])
+
+    def test_v010_schema_migration_and_camera_fcpxml_persistence(self) -> None:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        # Pre-create legacy v0.1.0 schema without camera / fcpxml_path columns
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE jobs (
+                    id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    vehicle TEXT NOT NULL,
+                    adapter TEXT NOT NULL,
+                    source_detail TEXT NOT NULL,
+                    local_path TEXT NOT NULL,
+                    sidecar_path TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    sha256 TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    duration_seconds REAL NOT NULL,
+                    width INTEGER NOT NULL,
+                    height INTEGER NOT NULL,
+                    codec TEXT NOT NULL,
+                    fps REAL NOT NULL,
+                    nb_frames INTEGER NOT NULL DEFAULT 0,
+                    status TEXT NOT NULL,
+                    backend TEXT NOT NULL,
+                    attempt_count INTEGER NOT NULL DEFAULT 0,
+                    max_attempts INTEGER NOT NULL,
+                    next_retry_at TEXT,
+                    last_error TEXT,
+                    remote_id TEXT,
+                    remote_uri TEXT,
+                    uploaded_at TEXT,
+                    note TEXT
+                );
+                INSERT INTO jobs (
+                    id, created_at, updated_at, vehicle, adapter, source_detail,
+                    local_path, sidecar_path, filename, sha256, size_bytes,
+                    duration_seconds, width, height, codec, fps, nb_frames,
+                    status, backend, attempt_count, max_attempts, note
+                ) VALUES (
+                    'legacy-1', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z',
+                    '2026 Model Y', 'fixture', 'testsrc2',
+                    '/tmp/legacy.mp4', '/tmp/legacy.json', 'legacy.mp4', 'b' * 64, 100,
+                    1.0, 320, 240, 'h264', 10.0, 10,
+                    'uploaded', 'local_dir', 1, 5, 'legacy-note'
+                );
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with JobQueue(self.db_path) as queue:
+            legacy = queue.get_job("legacy-1")
+            self.assertIsNotNone(legacy)
+            assert legacy is not None
+            self.assertEqual(legacy.camera, "all")
+            self.assertIsNone(legacy.fcpxml_path)
+
+            cap = _make_capture_result(self.tmp_dir, "front_clip.mp4")
+            fcpxml_path = cap.media_path.with_suffix(".fcpxml")
+            fcpxml_path.write_text("<fcpxml version=\"1.10\"/>", encoding="utf-8")
+            cap.camera = "front"
+            cap.fcpxml_path = fcpxml_path
+
+            enqueued = queue.enqueue(cap, backend="local_dir", max_attempts=3)
+            self.assertEqual(enqueued.camera, "front")
+            self.assertEqual(enqueued.fcpxml_path, str(fcpxml_path))
+
+            fetched = queue.get_job(enqueued.id)
+            assert fetched is not None
+            self.assertEqual(fetched.camera, "front")
+            self.assertEqual(fetched.fcpxml_path, str(fcpxml_path))
+
+        check_conn = sqlite3.connect(self.db_path)
+        try:
+            cols = {row[1] for row in check_conn.execute("PRAGMA table_info(jobs)").fetchall()}
+        finally:
+            check_conn.close()
+        self.assertIn("camera", cols)
+        self.assertIn("fcpxml_path", cols)
+
+    def test_concurrent_v010_schema_migration_and_init(self) -> None:
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        env = os.environ.copy()
+        env["PYTHONPATH"] = f"{src_dir}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_dir
+
+        v010_schema = """
+            CREATE TABLE jobs (
+                id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                vehicle TEXT NOT NULL,
+                adapter TEXT NOT NULL,
+                source_detail TEXT NOT NULL,
+                local_path TEXT NOT NULL,
+                sidecar_path TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                duration_seconds REAL NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                codec TEXT NOT NULL,
+                fps REAL NOT NULL,
+                nb_frames INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                backend TEXT NOT NULL,
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                max_attempts INTEGER NOT NULL,
+                next_retry_at TEXT,
+                last_error TEXT,
+                remote_id TEXT,
+                remote_uri TEXT,
+                uploaded_at TEXT,
+                note TEXT
+            );
+            INSERT INTO jobs (
+                id, created_at, updated_at, vehicle, adapter, source_detail,
+                local_path, sidecar_path, filename, sha256, size_bytes,
+                duration_seconds, width, height, codec, fps, nb_frames,
+                status, backend, attempt_count, max_attempts, note
+            ) VALUES (
+                'legacy-race-1', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z',
+                '2026 Model Y', 'fixture', 'testsrc2',
+                '/tmp/legacy.mp4', '/tmp/legacy.json', 'legacy.mp4', 'b', 100,
+                1.0, 320, 240, 'h264', 10.0, 10,
+                'pending_retry', 'local_dir', 1, 5, 'legacy-note'
+            );
+        """
+        script = (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "from tesla_livecam.queue import JobQueue\n"
+            "db_path, ready_path, go_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])\n"
+            "ready_path.write_text('1', encoding='utf-8')\n"
+            "while not go_path.exists():\n"
+            "    time.sleep(0.001)\n"
+            "with JobQueue(db_path) as q:\n"
+            "    job = q.get_job('legacy-race-1')\n"
+            "    assert job is not None and job.camera == 'all'\n"
+        )
+
+        for trial in range(4):
+            db_path = self.tmp_dir / f"race_v010_{trial}.db"
+            go_path = self.tmp_dir / f"go_{trial}"
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.executescript(v010_schema)
+                conn.commit()
+            finally:
+                conn.close()
+
+            ready_paths = [self.tmp_dir / f"ready_{trial}_{i}" for i in range(6)]
+            procs = [
+                subprocess.Popen(
+                    [sys.executable, "-c", script, str(db_path), str(ready_paths[i]), str(go_path)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                )
+                for i in range(6)
+            ]
+            deadline = time.monotonic() + 10.0
+            while not all(rp.exists() for rp in ready_paths):
+                if time.monotonic() > deadline:
+                    for p in procs:
+                        p.kill()
+                    self.fail("Workers did not reach ready barrier in time")
+                time.sleep(0.005)
+            go_path.write_text("go", encoding="utf-8")
+
+            failures: list[str] = []
+            for idx, proc in enumerate(procs):
+                out, err = proc.communicate(timeout=15)
+                if proc.returncode != 0:
+                    failures.append(f"trial={trial} proc={idx} rc={proc.returncode}: {err.strip() or out.strip()}")
+            self.assertEqual(failures, [], f"Concurrent v0.1.0 migration failed: {failures}")
 
 
 class TestFlockGuard(unittest.TestCase):

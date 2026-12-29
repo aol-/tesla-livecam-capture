@@ -6,6 +6,7 @@ import json
 import os
 import re
 import tomllib
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -49,6 +50,7 @@ class GeneralConfig:
     recordings_dir: Path = field(default_factory=lambda: expand_path("~/Videos/tesla-livecam"))
     state_dir: Path = field(default_factory=lambda: expand_path("~/.local/share/tesla-livecam"))
     notify: bool = True
+    webhook_url: str = ""
     delete_local_after_upload: bool = False
     log_level: str = "INFO"
 
@@ -59,7 +61,8 @@ class AdbCaptureConfig:
 
     adb_bin: str = "adb"
     serial: str = ""
-    method: str = "exec-out"
+    method: str = "pull"
+    launch_tesla_app: bool = False
     bit_rate: int = 8_000_000
     size: str = ""
     remote_tmp_path: str = "/sdcard/tesla_livecam_tmp.mp4"
@@ -101,6 +104,7 @@ class CaptureConfig:
     resolution: str = "1280x720"
     fps: int = 30
     video_filter: str = ""
+    keep_audio: bool = True
     adb: AdbCaptureConfig = field(default_factory=AdbCaptureConfig)
     stream: StreamCaptureConfig = field(default_factory=StreamCaptureConfig)
     command: CommandCaptureConfig = field(default_factory=CommandCaptureConfig)
@@ -149,6 +153,7 @@ class StorageConfig:
 
     backend: str = "local_dir"
     upload_sidecar: bool = True
+    generate_fcpxml: bool = True
     max_attempts: int = 10
     retry_base_seconds: int = 30
     retry_max_seconds: int = 3600
@@ -268,6 +273,13 @@ def validate_config(config: AppConfig) -> None:
         raise ConfigError("general.recordings_dir must not be empty")
     if not str(config.general.state_dir).strip():
         raise ConfigError("general.state_dir must not be empty")
+    webhook_url = config.general.webhook_url.strip()
+    if webhook_url:
+        parsed_webhook = urllib.parse.urlsplit(webhook_url)
+        if parsed_webhook.scheme.lower() not in ("http", "https") or not parsed_webhook.netloc:
+            raise ConfigError(
+                f"general.webhook_url must be a valid http:// or https:// URL (got {config.general.webhook_url!r})"
+            )
 
     if config.capture.adapter not in VALID_ADAPTERS:
         raise ConfigError(
@@ -399,6 +411,7 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
             _expect_str(general_tbl, "state_dir", "~/.local/share/tesla-livecam", "general")
         ),
         notify=_expect_bool(general_tbl, "notify", True, "general"),
+        webhook_url=_expect_str(general_tbl, "webhook_url", "", "general"),
         delete_local_after_upload=_expect_bool(
             general_tbl, "delete_local_after_upload", False, "general"
         ),
@@ -413,10 +426,14 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         resolution=_expect_str(capture_tbl, "resolution", "1280x720", "capture"),
         fps=_expect_int(capture_tbl, "fps", 30, "capture"),
         video_filter=_expect_str(capture_tbl, "video_filter", "", "capture"),
+        keep_audio=_expect_bool(capture_tbl, "keep_audio", True, "capture"),
         adb=AdbCaptureConfig(
             adb_bin=_expand_str_path(_expect_str(capture_adb_tbl, "adb_bin", "adb", "capture.adb")),
             serial=_expect_str(capture_adb_tbl, "serial", "", "capture.adb"),
-            method=_expect_str(capture_adb_tbl, "method", "exec-out", "capture.adb"),
+            method=_expect_str(capture_adb_tbl, "method", "pull", "capture.adb"),
+            launch_tesla_app=_expect_bool(
+                capture_adb_tbl, "launch_tesla_app", False, "capture.adb"
+            ),
             bit_rate=_expect_int(capture_adb_tbl, "bit_rate", 8_000_000, "capture.adb"),
             size=_expect_str(capture_adb_tbl, "size", "", "capture.adb"),
             remote_tmp_path=_expect_str(
@@ -445,6 +462,7 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
     storage = StorageConfig(
         backend=_expect_str(storage_tbl, "backend", "local_dir", "storage"),
         upload_sidecar=_expect_bool(storage_tbl, "upload_sidecar", True, "storage"),
+        generate_fcpxml=_expect_bool(storage_tbl, "generate_fcpxml", True, "storage"),
         max_attempts=_expect_int(storage_tbl, "max_attempts", 10, "storage"),
         retry_base_seconds=_expect_int(storage_tbl, "retry_base_seconds", 30, "storage"),
         retry_max_seconds=_expect_int(storage_tbl, "retry_max_seconds", 3600, "storage"),
@@ -497,6 +515,8 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         general.recordings_dir = expand_path(val)
     if val := os.environ.get("TESLA_LIVECAM_STATE_DIR", "").strip():
         general.state_dir = expand_path(val)
+    if val := os.environ.get("TESLA_LIVECAM_WEBHOOK_URL", "").strip():
+        general.webhook_url = val
     if val := os.environ.get("TESLA_LIVECAM_CAPTURE_ADAPTER", "").strip():
         capture.adapter = val
     if val := os.environ.get("TESLA_LIVECAM_CAPTURE_DURATION", "").strip():
@@ -564,6 +584,7 @@ vehicle_slug = "model-y"
 recordings_dir = "~/Videos/tesla-livecam"
 state_dir = "~/.local/share/tesla-livecam"
 notify = true
+webhook_url = ""                    # optional Discord/Slack webhook URL for setup reminders & alerts
 delete_local_after_upload = false
 log_level = "INFO"
 
@@ -575,11 +596,13 @@ ffprobe_bin = "ffprobe"
 resolution = "1280x720"
 fps = 30
 video_filter = ""                   # optional ffmpeg -vf filter (e.g. "crop=...,transpose=1")
+keep_audio = true                   # preserve/transcode audio to AAC when present (true | false)
 
 [capture.adb]
 adb_bin = "adb"
 serial = ""                         # optional ADB serial or host:port
-method = "exec-out"                 # "exec-out" | "pull"
+method = "pull"                     # "pull" (VFR-accurate) | "exec-out"
+launch_tesla_app = false            # true to auto-foreground com.teslamotors.tesla before recording
 bit_rate = 8000000
 size = ""                           # optional e.g. "1280x720"
 remote_tmp_path = "/sdcard/tesla_livecam_tmp.mp4"
@@ -600,6 +623,7 @@ source_path = ""                    # optional local .mp4 fixture; empty => ffmp
 [storage]
 backend = "local_dir"               # "local_dir" | "gdrive" | "http" | "command"
 upload_sidecar = true
+generate_fcpxml = true              # write & upload FCPXML v1.10 NLE clip/marker sidecar
 max_attempts = 10
 retry_base_seconds = 30
 retry_max_seconds = 3600
@@ -644,6 +668,7 @@ retry_interval_seconds = 60
             f"recordings_dir = {_toml_str(str(g.recordings_dir))}",
             f"state_dir = {_toml_str(str(g.state_dir))}",
             f"notify = {_toml_bool(g.notify)}",
+            f"webhook_url = {_toml_str(g.webhook_url)}",
             f"delete_local_after_upload = {_toml_bool(g.delete_local_after_upload)}",
             f"log_level = {_toml_str(g.log_level)}",
             "",
@@ -655,11 +680,13 @@ retry_interval_seconds = 60
             f"resolution = {_toml_str(c.resolution)}",
             f"fps = {c.fps}",
             f"video_filter = {_toml_str(c.video_filter)}",
+            f"keep_audio = {_toml_bool(c.keep_audio)}",
             "",
             "[capture.adb]",
             f"adb_bin = {_toml_str(c.adb.adb_bin)}",
             f"serial = {_toml_str(c.adb.serial)}",
             f"method = {_toml_str(c.adb.method)}",
+            f"launch_tesla_app = {_toml_bool(c.adb.launch_tesla_app)}",
             f"bit_rate = {c.adb.bit_rate}",
             f"size = {_toml_str(c.adb.size)}",
             f"remote_tmp_path = {_toml_str(c.adb.remote_tmp_path)}",
@@ -680,6 +707,7 @@ retry_interval_seconds = 60
             "[storage]",
             f"backend = {_toml_str(s.backend)}",
             f"upload_sidecar = {_toml_bool(s.upload_sidecar)}",
+            f"generate_fcpxml = {_toml_bool(s.generate_fcpxml)}",
             f"max_attempts = {s.max_attempts}",
             f"retry_base_seconds = {s.retry_base_seconds}",
             f"retry_max_seconds = {s.retry_max_seconds}",

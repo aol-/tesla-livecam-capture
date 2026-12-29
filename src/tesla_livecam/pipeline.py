@@ -53,6 +53,7 @@ class LivecamPipeline:
         duration_override: int | None = None,
         note: str | None = None,
         no_upload: bool = False,
+        camera: str | None = None,
     ) -> JobRecord:
         """Capture a recording under capture.lock, enqueue it, and upload unless no_upload=True."""
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -68,6 +69,7 @@ class LivecamPipeline:
                 adapter_override=adapter_override,
                 duration_override=duration_override,
                 note=note,
+                camera=camera,
             )
             job = self.queue.enqueue(
                 capture_result,
@@ -120,10 +122,10 @@ class LivecamPipeline:
                 )
                 result = backend.upload(job)
                 updated = self.queue.mark_uploaded(job.id, result)
-                update_sidecar_from_job(updated)
+                update_sidecar_from_job(updated, fcpxml_remote_uri=result.fcpxml_remote_uri)
 
                 if self.config.general.delete_local_after_upload is True:
-                    for path_str in (updated.local_path, updated.sidecar_path):
+                    for path_str in (updated.local_path, updated.sidecar_path, updated.fcpxml_path):
                         if path_str:
                             try:
                                 Path(path_str).unlink(missing_ok=True)

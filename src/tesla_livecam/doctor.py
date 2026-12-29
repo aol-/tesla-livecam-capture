@@ -449,3 +449,21 @@ def run_doctor(config: AppConfig) -> list[DoctorCheck]:
 def doctor_passed(checks: list[DoctorCheck]) -> bool:
     """Return True iff no required check has status == 'fail'."""
     return not any(check.required and check.status == "fail" for check in checks)
+
+
+def evaluate_prerequisites(config: AppConfig) -> list[str]:
+    """Return human-readable actionable strings for uncompleted manual setup prerequisites."""
+    issues: list[str] = []
+    if config.capture.adapter == "fixture":
+        issues.append(
+            "Capture adapter is still 'fixture' (synthetic demo mode). "
+            "Configure [capture].adapter = 'adb' (or 'stream'/'command') for 2026 Model Y Live-Cam capture."
+        )
+
+    for check in run_doctor(config):
+        if check.name in ("ffmpeg", "ffprobe", "capture_adapter", "storage_backend") and check.status in ("fail", "warn"):
+            msg = f"{check.name}: {check.detail}"
+            if check.hint:
+                msg += f" — {check.hint}"
+            issues.append(msg)
+    return issues

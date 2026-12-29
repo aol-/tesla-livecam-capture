@@ -13,13 +13,21 @@ from typing import Protocol
 from tesla_livecam.config import VALID_ADAPTERS, AppConfig
 from tesla_livecam.errors import AdapterUnavailableError, CaptureError, ConfigError
 from tesla_livecam.media import (
+    build_fcpxml,
     build_recording_paths,
     normalize_to_faststart,
     probe_media,
     resolve_binary,
+    write_fcpxml,
     write_sidecar,
 )
-from tesla_livecam.models import CaptureResult, JobStatus, format_iso_utc, utc_now_iso
+from tesla_livecam.models import (
+    CaptureResult,
+    JobStatus,
+    format_iso_utc,
+    normalize_camera_name,
+    utc_now_iso,
+)
 
 
 class CaptureAdapter(Protocol):
@@ -114,12 +122,19 @@ class StreamCaptureAdapter:
             cmd.extend(["-f", stream_cfg.input_format.strip()])
         if stream_cfg.input_args:
             cmd.extend(stream_cfg.input_args)
-        cmd.extend(["-i", url, "-t", str(duration_seconds)])
+        keep_audio = self.config.capture.keep_audio
+        cmd.extend(["-i", url, "-t", str(duration_seconds), "-map", "0:v:0"])
+        if keep_audio:
+            cmd.extend(["-map", "0:a?"])
 
         if stream_cfg.reencode:
-            cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-an"])
+            cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast"])
         else:
-            cmd.extend(["-c:v", "copy", "-an"])
+            cmd.extend(["-c:v", "copy"])
+        if keep_audio:
+            cmd.extend(["-c:a", "aac", "-b:a", "128k"])
+        else:
+            cmd.append("-an")
         cmd.append(str(raw_output_path))
 
         timeout = duration_seconds + 30
@@ -229,6 +244,42 @@ class AdbCaptureAdapter:
         )
         serial = self._select_device(adb)
         adb_prefix = [adb, "-s", serial]
+
+        if adb_cfg.launch_tesla_app:
+            launch_cmd = [
+                *adb_prefix,
+                "shell",
+                "monkey",
+                "-p",
+                "com.teslamotors.tesla",
+                "-c",
+                "android.intent.category.LAUNCHER",
+                "1",
+            ]
+            try:
+                launch_proc = subprocess.run(
+                    launch_cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise CaptureError(f"Timed out launching Tesla app on ADB device {serial}") from exc
+            except OSError as exc:
+                raise AdapterUnavailableError(f"Failed to execute adb ({adb}): {exc}") from exc
+
+            combined = f"{launch_proc.stdout}\n{launch_proc.stderr}".strip()
+            combined_lower = combined.lower()
+            if (
+                launch_proc.returncode != 0
+                or "no activities found" in combined_lower
+                or "monkey aborted" in combined_lower
+            ):
+                detail = combined or f"exit {launch_proc.returncode}"
+                raise CaptureError(
+                    f"Failed to foreground Tesla app (com.teslamotors.tesla) on {serial}: {detail}"
+                )
 
         record_opts = [
             "--bit-rate",
@@ -403,8 +454,10 @@ def capture_recording(
     adapter_override: str | None = None,
     duration_override: int | None = None,
     note: str | None = None,
+    camera: str | None = None,
 ) -> CaptureResult:
-    """Capture, normalize to faststart MP4, validate with ffprobe, and write sidecar JSON."""
+    """Capture, normalize to faststart MP4, validate with ffprobe, and write sidecars."""
+    camera_tag = normalize_camera_name(camera)
     duration = (
         duration_override if duration_override is not None else config.capture.duration_seconds
     )
@@ -421,21 +474,44 @@ def capture_recording(
         config.general.vehicle_slug,
         ts=created_dt,
     )
+    fcpxml_path = final_mp4.with_suffix(".fcpxml") if config.storage.generate_fcpxml else None
     raw_part = final_mp4.with_name(f"{final_mp4.name}.raw.part.mp4")
     remux_part = final_mp4.with_name(f"{final_mp4.name}.remux.part.mp4")
 
     try:
         source_detail, requires_reencode = adapter.capture(raw_part, duration)
         norm_timeout = max(duration + 60, 120)
+        comment_parts = [f"camera={camera_tag}", f"adapter={adapter.name}"]
+        if note and note.strip():
+            comment_parts.append(f"note={note.strip()}")
+        mp4_metadata = {
+            "title": f"{config.general.vehicle} Live-Cam ({camera_tag}) {created_at}",
+            "artist": config.general.vehicle,
+            "creation_time": created_at,
+            "comment": "; ".join(comment_parts),
+        }
         normalize_to_faststart(
             raw_part,
             final_mp4,
             ffmpeg_bin=config.capture.ffmpeg_bin,
             video_filter=config.capture.video_filter,
             reencode=requires_reencode,
+            keep_audio=config.capture.keep_audio,
+            metadata=mp4_metadata,
             timeout_seconds=norm_timeout,
         )
         media_info = probe_media(final_mp4, ffprobe_bin=config.capture.ffprobe_bin)
+
+        if fcpxml_path is not None:
+            fcpxml_content = build_fcpxml(
+                final_mp4,
+                media_info,
+                vehicle=config.general.vehicle,
+                created_at=created_at,
+                camera=camera_tag,
+                note=note,
+            )
+            write_fcpxml(fcpxml_path, fcpxml_content)
 
         sidecar_payload = {
             "vehicle": config.general.vehicle,
@@ -443,6 +519,7 @@ def capture_recording(
             "adapter": adapter.name,
             "source_detail": source_detail,
             "created_at": created_at,
+            "camera": camera_tag,
             "filename": final_mp4.name,
             "sha256": media_info.sha256,
             "size_bytes": media_info.size_bytes,
@@ -452,6 +529,12 @@ def capture_recording(
             "codec": media_info.codec,
             "fps": media_info.fps,
             "nb_frames": media_info.nb_frames,
+            "has_audio": media_info.has_audio,
+            "audio_codec": media_info.audio_codec,
+            "audio_sample_rate": media_info.audio_sample_rate,
+            "audio_channels": media_info.audio_channels,
+            "fcpxml_path": str(fcpxml_path) if fcpxml_path is not None else None,
+            "fcpxml_remote_uri": None,
             "note": note,
             "upload_status": JobStatus.CAPTURED.value,
             "upload_backend": config.storage.backend,
@@ -472,11 +555,15 @@ def capture_recording(
             vehicle=config.general.vehicle,
             created_at=created_at,
             note=note,
+            camera=camera_tag,
+            fcpxml_path=fcpxml_path,
         )
     except Exception:
         remux_part.unlink(missing_ok=True)
         final_mp4.unlink(missing_ok=True)
         sidecar_json.unlink(missing_ok=True)
+        if fcpxml_path is not None:
+            fcpxml_path.unlink(missing_ok=True)
         raise
     finally:
         raw_part.unlink(missing_ok=True)
