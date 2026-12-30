@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tesla-livecam"
-version = "0.3.0"
+version = "0.4.0"
 description = "Personal production tool to capture Tesla Live-Cam & lossless 6-camera ~30s USB clips for a 2026 Model Y, sync via Pixel 11 Pro, and edit in a 6-camera Web Studio."
 requires-python = ">=3.11"
 dependencies = []

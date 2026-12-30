@@ -2,7 +2,7 @@
 `udta` tag reader, and `0x424242` H.264 SEI Protobuf telemetry extractor.
 
 Designed for zero external runtime dependencies so `tesla-livecam clip30` runs natively on
-`lubaxe/glovebox` SBC images (Radxa Cubie A7Z / Raspberry Pi Zero 2 W) without `ffmpeg`,
+`lubaxe/glovebox` SBC images (Radxa Cubie A7 / Raspberry Pi Zero 2 W) without `ffmpeg`,
 while preserving 100% of video bits, `udta` city/street tags, and H.264 SEI NAL units.
 """
 
@@ -22,6 +22,30 @@ from typing import Any
 from tesla_livecam.errors import MP4FormatError
 
 _STREAM_COPY_CHUNK = 1024 * 1024
+_MAX_TOP_LEVEL_BOXES = 4096
+_MAX_CHILD_BOXES = 16384
+_MAX_MP4_SAMPLES = 2_000_000
+_MAX_VALID_SPEED_MPS = 150.0
+_MAX_VALID_ACCEL_MPS2 = 200.0
+_MAX_VALID_STEERING_DEG = 1080.0
+
+
+def fsync_directory(directory: Path) -> None:
+    """Best-effort POSIX parent-directory fsync so atomic os.replace() survives sudden power loss."""
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(str(directory), dir_flags)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 _GEAR_NAMES: dict[int, str] = {
     0: "PARK",
     1: "DRIVE",
@@ -88,6 +112,7 @@ class SeiTelemetrySummary:
     last_lon: float | None = None
     heading_deg: float | None = None
     peak_accel_mps2: float | None = None
+    corrupt_sei_frames: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -185,6 +210,8 @@ def _iter_boxes_in_bytes(
     boxes: list[BoxHeader] = []
     pos = start
     while pos < limit:
+        if len(boxes) >= _MAX_CHILD_BOXES:
+            raise MP4FormatError(f"Excessive MP4 child box count (>{_MAX_CHILD_BOXES})")
         if pos + 8 > limit:
             raise MP4FormatError(f"Truncated MP4 box header at offset {pos}")
         raw_size, box_type = struct.unpack_from(">I4s", buf, pos)
@@ -224,6 +251,10 @@ def scan_top_level_boxes(path: Path) -> list[BoxHeader]:
     try:
         with target.open("rb") as fh:
             while pos < file_size:
+                if len(boxes) >= _MAX_TOP_LEVEL_BOXES:
+                    raise MP4FormatError(
+                        f"Excessive top-level MP4 box count (>{_MAX_TOP_LEVEL_BOXES}) in {target}"
+                    )
                 if pos + 8 > file_size:
                     raise MP4FormatError(
                         f"Truncated top-level MP4 box header at offset {pos} in {target}"
@@ -548,6 +579,14 @@ def parse_mp4_segment(path: Path) -> ParsedMP4Segment:
     ):
         raise MP4FormatError(f"No valid video track ('vide') found in {target}")
 
+    if len(tkhd_box) < 12:
+        raise MP4FormatError(f"Truncated tkhd box in {target}")
+    tkhd_ver = tkhd_box[8]
+    if (tkhd_ver == 0 and len(tkhd_box) < 32) or (tkhd_ver == 1 and len(tkhd_box) < 44) or tkhd_ver not in (0, 1):
+        raise MP4FormatError(f"Unsupported or truncated tkhd version {tkhd_ver} in {target}")
+
+    if len(mdhd_box) < 12:
+        raise MP4FormatError(f"Truncated mdhd box in {target}")
     mdhd_ver = mdhd_box[8]
     if mdhd_ver == 0 and len(mdhd_box) >= 28:
         _, _, media_timescale, media_duration = struct.unpack_from(">IIII", mdhd_box, 12)
@@ -607,6 +646,10 @@ def parse_mp4_segment(path: Path) -> ParsedMP4Segment:
     fixed_sample_size, sample_count = struct.unpack_from(">II", stsz_box, 12)
     if sample_count <= 0:
         raise MP4FormatError(f"MP4 video track has 0 samples in {target}")
+    if sample_count > _MAX_MP4_SAMPLES:
+        raise MP4FormatError(
+            f"MP4 video track sample_count={sample_count} exceeds safety cap ({_MAX_MP4_SAMPLES}) in {target}"
+        )
     if fixed_sample_size > 0:
         sample_sizes = [fixed_sample_size] * sample_count
     else:
@@ -628,12 +671,15 @@ def parse_mp4_segment(path: Path) -> ParsedMP4Segment:
         pos += 8
         if delta < 0:
             raise MP4FormatError(f"Negative stts delta in {target}")
-        sample_deltas.extend([delta] * cnt)
+        remaining = sample_count - len(sample_deltas)
+        if remaining <= 0:
+            break
+        take = min(cnt, remaining)
+        if take > 0:
+            sample_deltas.extend([delta] * take)
     if len(sample_deltas) < sample_count:
         pad_delta = sample_deltas[-1] if sample_deltas else max(1, media_timescale // 30)
         sample_deltas.extend([pad_delta] * (sample_count - len(sample_deltas)))
-    elif len(sample_deltas) > sample_count:
-        sample_deltas = sample_deltas[:sample_count]
 
     dts_ticks = [0] * (sample_count + 1)
     acc = 0
@@ -647,6 +693,10 @@ def parse_mp4_segment(path: Path) -> ParsedMP4Segment:
         if len(stss_box) < 16:
             raise MP4FormatError(f"Truncated stss box in {target}")
         stss_count = struct.unpack_from(">I", stss_box, 12)[0]
+        if stss_count > _MAX_MP4_SAMPLES:
+            raise MP4FormatError(
+                f"MP4 stss_count={stss_count} exceeds safety cap ({_MAX_MP4_SAMPLES}) in {target}"
+            )
         if len(stss_box) < 16 + 4 * stss_count:
             raise MP4FormatError(f"Truncated stss entries in {target}")
         raw_syncs = struct.unpack_from(f">{stss_count}I", stss_box, 16)
@@ -677,11 +727,14 @@ def parse_mp4_segment(path: Path) -> ParsedMP4Segment:
             # Note: ffmpeg often writes signed composition offsets even with ctts v0; unpack '>Ii' safely if high bit set.
             if ctts_ver == 0 and coff >= 2**31:
                 coff -= 2**32
-            ctts_offsets.extend([coff] * cnt)
+            remaining = sample_count - len(ctts_offsets)
+            if remaining <= 0:
+                break
+            take = min(cnt, remaining)
+            if take > 0:
+                ctts_offsets.extend([coff] * take)
         if len(ctts_offsets) < sample_count:
             ctts_offsets.extend([0] * (sample_count - len(ctts_offsets)))
-        elif len(ctts_offsets) > sample_count:
-            ctts_offsets = ctts_offsets[:sample_count]
 
     # Parse stco / co64 (ChunkOffsetBox)
     if b"stco" in stbl_map:
@@ -689,6 +742,10 @@ def parse_mp4_segment(path: Path) -> ParsedMP4Segment:
         if len(stco_box) < 16:
             raise MP4FormatError(f"Truncated stco box in {target}")
         chunk_count = struct.unpack_from(">I", stco_box, 12)[0]
+        if chunk_count > _MAX_MP4_SAMPLES:
+            raise MP4FormatError(
+                f"MP4 stco chunk_count={chunk_count} exceeds safety cap ({_MAX_MP4_SAMPLES}) in {target}"
+            )
         if len(stco_box) < 16 + 4 * chunk_count:
             raise MP4FormatError(f"Truncated stco entries in {target}")
         chunk_offsets = list(struct.unpack_from(f">{chunk_count}I", stco_box, 16))
@@ -697,6 +754,10 @@ def parse_mp4_segment(path: Path) -> ParsedMP4Segment:
         if len(co64_box) < 16:
             raise MP4FormatError(f"Truncated co64 box in {target}")
         chunk_count = struct.unpack_from(">I", co64_box, 12)[0]
+        if chunk_count > _MAX_MP4_SAMPLES:
+            raise MP4FormatError(
+                f"MP4 co64 chunk_count={chunk_count} exceeds safety cap ({_MAX_MP4_SAMPLES}) in {target}"
+            )
         if len(co64_box) < 16 + 8 * chunk_count:
             raise MP4FormatError(f"Truncated co64 entries in {target}")
         chunk_offsets = list(struct.unpack_from(f">{chunk_count}Q", co64_box, 16))
@@ -713,11 +774,17 @@ def parse_mp4_segment(path: Path) -> ParsedMP4Segment:
         raise MP4FormatError(f"Invalid or truncated stsc box in {target}")
     stsc_entries: list[tuple[int, int, int]] = []
     pos = 16
+    prev_first_chunk = 0
     for _ in range(stsc_count):
         first_chunk, samples_per_chunk, sdi = struct.unpack_from(">III", stsc_box, pos)
         pos += 12
-        if first_chunk < 1:
+        if first_chunk < 1 or first_chunk <= prev_first_chunk or first_chunk > chunk_count:
             raise MP4FormatError(f"Invalid stsc first_chunk={first_chunk} in {target}")
+        if samples_per_chunk <= 0 or samples_per_chunk > _MAX_MP4_SAMPLES:
+            raise MP4FormatError(
+                f"Invalid stsc samples_per_chunk={samples_per_chunk} in {target}"
+            )
+        prev_first_chunk = first_chunk
         stsc_entries.append((first_chunk, samples_per_chunk, sdi))
 
     samples: list[tuple[int, int]] = []
@@ -971,6 +1038,7 @@ def extract_sei_telemetry(
 
     sample_slice = seg.samples if max_frames is None else seg.samples[: max(0, max_frames)]
     sei_count = 0
+    corrupt_sei_frames = 0
     version: int | None = None
     gears: set[str] = set()
     ap_states: set[str] = set()
@@ -991,7 +1059,11 @@ def extract_sei_telemetry(
         with seg.path.open("rb") as fh, mmap.mmap(
             fh.fileno(), 0, access=mmap.ACCESS_READ
         ) as mm:
+            mm_len = len(mm)
             for s_off, s_sz in sample_slice:
+                if s_off < 0 or s_sz <= 0 or s_off + s_sz > mm_len:
+                    corrupt_sei_frames += 1
+                    continue
                 p = s_off
                 end = s_off + s_sz
                 while p + nl_size < end:
@@ -1002,12 +1074,20 @@ def extract_sei_telemetry(
                     else:
                         nlen = mm[p]
                     if nlen <= 0 or p + nl_size + nlen > end:
+                        corrupt_sei_frames += 1
                         break
                     nal_hdr = mm[p + nl_size]
                     if (nal_hdr & 0x1F) == 6:
                         nal_data = mm[p + nl_size : p + nl_size + nlen]
-                        decoded = _extract_tesla_sei_from_nal(nal_data)
-                        if decoded is not None:
+                        try:
+                            decoded = _extract_tesla_sei_from_nal(nal_data)
+                        except (ValueError, struct.error, IndexError):
+                            corrupt_sei_frames += 1
+                            decoded = None
+                        if decoded is None:
+                            if b"\x42\x42\x42" in nal_data:
+                                corrupt_sei_frames += 1
+                        else:
                             sei_count += 1
                             if version is None and "version" in decoded:
                                 version = decoded["version"]
@@ -1021,14 +1101,16 @@ def extract_sei_telemetry(
                                 )
                             if "vehicle_speed_mps" in decoded:
                                 spd = float(decoded["vehicle_speed_mps"])
-                                if max_speed_mps is None or spd > max_speed_mps:
-                                    max_speed_mps = spd
+                                if math.isfinite(spd) and 0.0 <= spd <= _MAX_VALID_SPEED_MPS:
+                                    if max_speed_mps is None or spd > max_speed_mps:
+                                        max_speed_mps = spd
                             if "steering_wheel_angle" in decoded:
                                 st = float(decoded["steering_wheel_angle"])
-                                if min_steer is None or st < min_steer:
-                                    min_steer = st
-                                if max_steer is None or st > max_steer:
-                                    max_steer = st
+                                if math.isfinite(st) and abs(st) <= _MAX_VALID_STEERING_DEG:
+                                    if min_steer is None or st < min_steer:
+                                        min_steer = st
+                                    if max_steer is None or st > max_steer:
+                                        max_steer = st
                             if decoded.get("brake_applied"):
                                 brake_frames += 1
                             if decoded.get("blinker_on_left"):
@@ -1037,27 +1119,44 @@ def extract_sei_telemetry(
                                 right_blinker += 1
                             lat = decoded.get("latitude_deg")
                             lon = decoded.get("longitude_deg")
-                            if lat is not None and lon is not None and (lat != 0.0 or lon != 0.0):
+                            if (
+                                lat is not None
+                                and lon is not None
+                                and math.isfinite(float(lat))
+                                and math.isfinite(float(lon))
+                                and -90.0 <= float(lat) <= 90.0
+                                and -180.0 <= float(lon) <= 180.0
+                                and (float(lat) != 0.0 or float(lon) != 0.0)
+                            ):
                                 if first_lat is None:
                                     first_lat = round(float(lat), 6)
                                     first_lon = round(float(lon), 6)
                                 last_lat = round(float(lat), 6)
                                 last_lon = round(float(lon), 6)
                             if "heading_deg" in decoded:
-                                last_heading = round(float(decoded["heading_deg"]), 2)
-                            ax = float(decoded.get("accel_x", 0.0))
-                            ay = float(decoded.get("accel_y", 0.0))
-                            az = float(decoded.get("accel_z", 0.0))
+                                hdg = float(decoded["heading_deg"])
+                                if math.isfinite(hdg) and -360.0 <= hdg <= 720.0:
+                                    last_heading = round(hdg % 360.0, 2)
                             if "accel_x" in decoded or "accel_y" in decoded or "accel_z" in decoded:
-                                mag = math.sqrt(ax * ax + ay * ay + az * az)
-                                if peak_accel is None or mag > peak_accel:
-                                    peak_accel = mag
+                                ax = float(decoded.get("accel_x", 0.0))
+                                ay = float(decoded.get("accel_y", 0.0))
+                                az = float(decoded.get("accel_z", 0.0))
+                                if math.isfinite(ax) and math.isfinite(ay) and math.isfinite(az):
+                                    mag = math.hypot(ax, ay, az)
+                                    if math.isfinite(mag) and mag <= _MAX_VALID_ACCEL_MPS2:
+                                        if peak_accel is None or mag > peak_accel:
+                                            peak_accel = mag
                     p += nl_size + nlen
-    except OSError:
-        return SeiTelemetrySummary(total_frames=total_frames)
+    except (OSError, ValueError, struct.error, IndexError, OverflowError):
+        return SeiTelemetrySummary(total_frames=total_frames, corrupt_sei_frames=corrupt_sei_frames)
 
     if sei_count == 0:
-        return SeiTelemetrySummary(has_sei=False, sei_frame_count=0, total_frames=total_frames)
+        return SeiTelemetrySummary(
+            has_sei=False,
+            sei_frame_count=0,
+            total_frames=total_frames,
+            corrupt_sei_frames=corrupt_sei_frames,
+        )
 
     return SeiTelemetrySummary(
         has_sei=True,
@@ -1079,6 +1178,7 @@ def extract_sei_telemetry(
         last_lon=last_lon,
         heading_deg=last_heading,
         peak_accel_mps2=round(peak_accel, 3) if peak_accel is not None else None,
+        corrupt_sei_frames=corrupt_sei_frames,
     )
 
 
@@ -1458,6 +1558,7 @@ def slice_and_concat_mp4(
             os.fsync(out_fh.fileno())
 
         os.replace(part_path, dst)
+        fsync_directory(dst.parent)
     except Exception:
         part_path.unlink(missing_ok=True)
         raise

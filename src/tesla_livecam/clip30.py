@@ -1,7 +1,7 @@
 """Zero-dependency lossless last-~30s multi-camera Tesla USB extractor and Pixel 11 Pro pusher.
 
 Designed to run both on the Linux workstation and on lightweight USB-gadget SBCs
-(`lubaxe/glovebox` on Radxa Cubie A7Z or Raspberry Pi Zero 2 W) with pure Python >=3.11
+(`lubaxe/glovebox` on Radxa Cubie A7 or Raspberry Pi Zero 2 W) with pure Python >=3.11
 stdlib and zero `ffmpeg` requirement.
 """
 
@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -30,6 +31,7 @@ from tesla_livecam.models import TESLA_USB_CAMERAS, validate_event_id
 from tesla_livecam.mp4_slice import (
     ParsedMP4Segment,
     SliceResult,
+    fsync_directory,
     is_mp4_ready,
     parse_mp4_segment,
     select_gop_sample_range,
@@ -203,6 +205,10 @@ def _collect_segments_in_dir(
             if not match:
                 continue
             stamp_str, cam = match.group(1), match.group(2)
+            try:
+                _parse_stamp(stamp_str)
+            except ValueError:
+                continue
             grouped.setdefault(stamp_str, {})[cam] = entry
 
     return grouped
@@ -424,9 +430,47 @@ def _write_atomic_bytes(dst: Path, content: bytes) -> str:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, dst)
+        fsync_directory(dst.parent)
     finally:
         tmp.unlink(missing_ok=True)
     return digest
+
+
+ORPHAN_TEMP_FILE_RE = re.compile(
+    r"^\.?.+\.(?:(?:part|remux|ingest)\.\d+\.[0-9a-f]{8}\.(?:tmp|part(?:\.mp4)?)|\d+\.[0-9a-f]{8}\.tmp)$"
+)
+
+
+def cleanup_stale_part_files(root_dir: Path, *, max_depth: int = 2) -> int:
+    """Safely prune orphaned power-loss `.part`/`.remux`/`.ingest` temp files (never touches Syncthing temps)."""
+    base = Path(root_dir).expanduser()
+    if not base.is_dir():
+        return 0
+    removed = 0
+
+    def _walk(cur: Path, depth: int) -> None:
+        nonlocal removed
+        try:
+            entries = list(cur.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            name = entry.name
+            if name.startswith(".syncthing."):
+                continue
+            if entry.is_file() and ORPHAN_TEMP_FILE_RE.fullmatch(name):
+                try:
+                    entry.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+            elif entry.is_dir() and not entry.is_symlink() and depth < max_depth:
+                _walk(entry, depth + 1)
+
+    _walk(base, 0)
+    if removed > 0:
+        fsync_directory(base)
+    return removed
 
 
 def _order_cameras(cameras: set[str], allowed_filter: set[str] | None = None) -> list[str]:
@@ -491,10 +535,10 @@ def extract_candidate_bundle(
     settle_ms: int = 0,
 ) -> ExtractedEventBundle:
     """Extract the lossless `+faststart` ~30s multi-camera bundle for `candidate` into `out_dir/<event_id>/`."""
-    if duration_seconds <= 0:
-        raise ConfigError(f"duration_seconds must be > 0 (got {duration_seconds})")
-    if post_pad_seconds < 0:
-        raise ConfigError(f"post_pad_seconds must be >= 0 (got {post_pad_seconds})")
+    if not math.isfinite(duration_seconds) or duration_seconds <= 0:
+        raise ConfigError(f"duration_seconds must be finite and > 0 (got {duration_seconds})")
+    if not math.isfinite(post_pad_seconds) or post_pad_seconds < 0:
+        raise ConfigError(f"post_pad_seconds must be finite and >= 0 (got {post_pad_seconds})")
 
     settle_sec = max(0.0, settle_ms / 1000.0)
     latest_mtime = _wait_for_dir_listing_stable(candidate.source_dir, settle_sec)
@@ -992,23 +1036,42 @@ def push_bundle_to_phone(
     return ", ".join(target_desc) if target_desc else None
 
 
-def _load_ledger(ledger_path: Path) -> dict[str, dict[str, Any]]:
-    if not ledger_path.is_file():
-        return {}
+def _parse_ledger_file(path: Path) -> dict[str, dict[str, Any]] | None:
+    if not path.is_file():
+        return None
     try:
-        raw = json.loads(ledger_path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return {}
+        return None
     if not isinstance(raw, dict):
-        return {}
+        return None
     events = raw.get("events")
     if not isinstance(events, dict):
-        return {}
+        return None
     return {str(k): v for k, v in events.items() if isinstance(v, dict)}
+
+
+def _load_ledger(ledger_path: Path) -> dict[str, dict[str, Any]]:
+    primary = _parse_ledger_file(ledger_path)
+    if primary is not None:
+        return primary
+    bak_path = ledger_path.with_name(f"{ledger_path.name}.bak")
+    backup = _parse_ledger_file(bak_path)
+    if backup is not None:
+        logger.warning("Recovered clip30 ledger from power-loss backup %s", bak_path)
+        return backup
+    return {}
 
 
 def _save_ledger(ledger_path: Path, events: dict[str, dict[str, Any]]) -> None:
     payload = (json.dumps({"events": events}, indent=2) + "\n").encode("utf-8")
+    if ledger_path.is_file() and _parse_ledger_file(ledger_path) is not None:
+        try:
+            prev_bytes = ledger_path.read_bytes()
+            if prev_bytes:
+                _write_atomic_bytes(ledger_path.with_name(f"{ledger_path.name}.bak"), prev_bytes)
+        except OSError:
+            pass
     _write_atomic_bytes(ledger_path, payload)
 
 
@@ -1044,6 +1107,15 @@ def run_clip30_pass(
     summary = Clip30RunSummary()
 
     with flock_guard(lock_path):
+        pruned_state = cleanup_stale_part_files(state_root, max_depth=1)
+        pruned_out = cleanup_stale_part_files(Path(out_dir).expanduser(), max_depth=2)
+        if pruned_state or pruned_out:
+            logger.info(
+                "Pruned %d orphaned temp file(s) after prior interrupted run (state=%d, out=%d)",
+                pruned_state + pruned_out,
+                pruned_state,
+                pruned_out,
+            )
         ledger = _load_ledger(ledger_path)
         candidates = discover_usb_sources(
             usb_root,
@@ -1166,6 +1238,8 @@ def watch_clip30_loop(
 ) -> Clip30RunSummary:
     """Continuously poll `usb_root` for new Tesla USB clips and push ~30s bundles to Pixel 11 Pro."""
     pass_kwargs.setdefault("fallback_recent_when_empty", False)
+    if not math.isfinite(float(poll_interval_seconds)) or float(poll_interval_seconds) <= 0:
+        raise ConfigError(f"poll_interval_seconds must be finite and > 0 (got {poll_interval_seconds})")
     interval = max(0.1, float(poll_interval_seconds))
     aggregate = Clip30RunSummary()
     iteration = 0

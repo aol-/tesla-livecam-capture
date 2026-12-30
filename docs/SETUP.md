@@ -1,6 +1,6 @@
 # Setup Guide: 2026 Model Y 6-Camera USB ~30s Pipeline, Pixel 11 Pro Sync, Web Studio & Live-Cam
 
-This guide covers all vehicle, glovebox SBC (`lubaxe/glovebox`), Pixel 11 Pro (512 GB deferred-Wi-Fi buffer), 6-Camera Web Studio, Live-Cam capture adapter, storage, and daemon setup steps for `tesla-livecam` (`v0.3.0`) with a **2026 Model Y**.
+This guide covers all vehicle, glovebox SBC (`lubaxe/glovebox` on **Radxa Cubie A7**), Pixel 11 Pro (512 GB deferred-Wi-Fi buffer), 6-Camera Web Studio, Live-Cam capture adapter, storage, and daemon setup steps for `tesla-livecam` (`v0.4.0`) with a **2026 Model Y**.
 
 ---
 
@@ -8,8 +8,10 @@ This guide covers all vehicle, glovebox SBC (`lubaxe/glovebox`), Pixel 11 Pro (5
 
 Because remote Sentry Mode Live Camera streams low-bitrate WebRTC video, full-resolution **2026 Model Y (HW4)** footage (`front` `2896x1876` + 5 surround cameras `1448x938` with embedded `0x424242` H.264 SEI telemetry and `udta` city/street tags) comes from the glovebox USB drive:
 
-1. **Glovebox USB-Gadget SBC (`Radxa Cubie A7Z` or `Raspberry Pi Zero 2 W` running `lubaxe/glovebox`)**:
+1. **Glovebox USB-Gadget SBC (`Radxa Cubie A7` or `Raspberry Pi Zero 2 W` running `lubaxe/glovebox`)**:
+   - Uses the standard USB-C gadget port and onboard Wi-Fi on the **Radxa Cubie A7** — **no GPIO headers or soldering required**.
    - Copy the `tesla-livecam` folder (`src/tesla_livecam/`) onto the SBC at `/opt/tesla-livecam/src` (requires only `python3 >= 3.11` stdlib — **no `ffmpeg` installation needed**).
+   - Run `tesla-livecam doctor --sbc --usb-root /mnt/teslacam` on the **Radxa Cubie A7** to verify Python runtime, zero-`ffmpeg` `mp4_slice` readiness, outbox/state disk space, orphaned temp cleanup status, USB mount layout, and `/proc/net/route` hotspot gateway detection before driving.
    - Enable `contrib/sbc/tesla-clip30-watch.service` (or invoke `contrib/sbc/glovebox-post-snapshot.sh` from your USB snapshot hook).
    - When you tap the Dashcam Save icon, honk, or trigger Sentry Mode, `tesla-livecam clip30` slices the last `~30s` (`t_trigger + 5s` post-pad, stitching seamlessly across 1-minute segment boundaries) into `<out_dir>/<event_id>/YYYY-MM-DD_HH-MM-SS-<camera>.mp4` (`+faststart`, `front` + `event.json` first).
 2. **Wireless Transfer to Pixel 11 Pro (512 GB Local Storage)**:

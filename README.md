@@ -2,10 +2,11 @@
 
 **Lossless 6-Camera ~30s USB Extraction, Pixel 11 Pro Deferred-Wi-Fi Sync, 6-Camera Web Editing Studio, and One-Tap Live-Cam Capture for a 2026 Model Y.**
 
-`tesla-livecam` (`v0.3.0`) is a zero-external-runtime-dependency (`Python >=3.11` stdlib; `ffmpeg`/`ffprobe` optional on SBCs, used on workstations for live-stream adapters) production suite built for the **2026 Model Y (HW4)**:
+`tesla-livecam` (`v0.4.0`) is a zero-external-runtime-dependency (`Python >=3.11` stdlib; `ffmpeg`/`ffprobe` optional on SBCs, used on workstations for live-stream adapters) production suite built for the **2026 Model Y (HW4)**:
 
 1. **Zero-Dependency Lossless Last-~30s 6-Camera USB Extractor (`tesla-livecam clip30`)**:
-   - Runs directly on a glovebox USB-gadget SBC (`lubaxe/glovebox` on **Radxa Cubie A7Z** or **Raspberry Pi Zero 2 W**) with **zero `ffmpeg` dependency**.
+   - Runs directly on a glovebox USB-gadget SBC (`lubaxe/glovebox` on **Radxa Cubie A7** or **Raspberry Pi Zero 2 W**) over USB-C & Wi-Fi with **zero `ffmpeg` dependency** and **no GPIO headers required**.
+   - **v0.4.0 Power-Loss & Corrupt-Media Hardening:** Atomic clip/metadata/ledger writes with file `fsync()` + parent-directory `fsync()` + backup ledger recovery (`clip30_state.json.bak`) + automatic orphaned `.part.*.tmp` pruning after sudden glovebox power loss; bounded ISO-BMFF sample-table parsing (`stsz`/`stts`/`ctts`/`stsc` anti-OOM caps) and corrupt H.264 SEI/NAL frame isolation; and `tesla-livecam doctor [--sbc] [--usb-root <dir>] [--json]` pre-flight diagnostics.
    - Pure-Python ISO-BMFF / MP4 GOP-aligned slicer & 2-segment seam concatenator extracts the last `~30s` across all 6 HW4 cameras (`front` `2896x1876`, `back`/`left_repeater`/`right_repeater`/`left_pillar`/`right_pillar` `1448x938` — synchronized to `< 5 ms`) into `+faststart` MP4s (`ftyp | moov | mdat`) while preserving **100% of video bits**, Tesla `udta` city/street tags (`\xa9nam`/`\xa9cmt`), `ExportDash`-canonical `<event_id>/YYYY-MM-DD_HH-MM-SS-<camera>.mp4` + `event.json` naming, and **`0x424242` H.264 SEI Protobuf telemetry** (speed, gear, Autopilot state, steering, brake/blinkers, GPS, 3-axis acceleration).
    - Anchors on `event.json` `"timestamp"` (`t_out = min(t_end, t_trigger + 5s)`, `t_in = max(t_start, t_out - 30s)`) for `SavedClips` / `SentryClips`, or `[t_end - 30s, t_end]` for `RecentClips` (flat or `YYYY-MM-DD/` date subfolders).
 2. **Pixel 11 Pro (512 GB) Local Staging & Deferred Home Wi-Fi Sync**:
@@ -46,7 +47,7 @@ tesla-livecam serve
 
 | Stage | Where It Runs | What Happens |
 | :--- | :--- | :--- |
-| **1. In-Car USB Capture & ~30s Slice** | USB-C SBC in glovebox (`lubaxe/glovebox` on Radxa Cubie A7Z / Pi Zero 2 W) | Vehicle writes raw 6-camera H.264 segments to USB gadget; `tesla-livecam clip30 --watch` slices the last `~30s` (`event.json` trigger + `5s` post-pad) across all 6 cameras into `+faststart` MP4s (`front` first) with zero `ffmpeg` dependency. |
+| **1. In-Car USB Capture & ~30s Slice** | USB-C SBC in glovebox (`lubaxe/glovebox` on Radxa Cubie A7 / Pi Zero 2 W) | Vehicle writes raw 6-camera H.264 segments to USB gadget; `tesla-livecam clip30 --watch` slices the last `~30s` (`event.json` trigger + `5s` post-pad) across all 6 cameras into `+faststart` MP4s (`front` first) with zero `ffmpeg` dependency. |
 | **2. Wireless Transfer to Pixel 11 Pro (512 GB)** | SBC -> Pixel 11 Pro over Wi-Fi Hotspot / Syncthing-Fork | `Syncthing-Fork` syncs `<out_dir>/<event_id>/` directly to phone storage, **or** `clip30` streams HTTP `PUT` to `/proc/net/route` hotspot `$GATEWAY_IP` (`event.json` + `*-front.mp4` first, then 5 secondary cameras). All clips buffer locally on the 512 GB phone with zero cellular data usage. |
 | **3. Deferred Home Wi-Fi Upload** | Pixel 11 Pro -> Linux Workstation (`tesla-livecam serve`) | When Pixel 11 Pro joins Home Wi-Fi, FolderSync / Syncthing drops bundles into `~/Videos/tesla-livecam-inbox/` **or** `contrib/sbc/pixel-home-wifi-upload.sh` streams `PUT /ingest/<event_id>/<filename>` with `X-SHA256` verification & deduplication. |
 | **4. 6-Camera Web Studio & NLE Export** | Browser (`GET /`) -> DaVinci Resolve / FCP / Premiere / `ExportDash` | Scrub all 6 cameras in sync, inspect `0x424242` SEI speed/gear/AP/GPS telemetry, set lossless In/Out trim points, and export `+faststart` trimmed bundles + multi-camera **FCPXML v1.10** (`.fcpxml`). |
@@ -69,7 +70,7 @@ Subcommands:
 - `tesla-livecam status [--status <filter>] [--limit <n>]` — Show queue counts and recent jobs.
 - `tesla-livecam retry [--include-failed] [--id <job_id>]` — Recover interrupted uploads, retry due jobs, and evaluate once-daily prerequisite reminders.
 - `tesla-livecam serve [--host <ip>] [--port <port>]` — Run the 6-Camera Web Editing Studio, streaming `PUT /ingest` endpoint, watched inbox scanner, Range media streamer, and background retry loop.
-- `tesla-livecam doctor` — Validate environment, toolchain, capture adapter, and storage backend.
+- `tesla-livecam doctor [--sbc] [--usb-root <dir>] [--json]` — Pre-flight check validating environment, toolchain (`ffmpeg`/`ffprobe` optional in `--sbc` mode for Radxa Cubie A7), disk space, read-only USB mount/TeslaCam layout, orphaned `.part.*.tmp` files, capture adapter, and storage backend.
 
 ### Exit Codes
 

@@ -5,13 +5,18 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.parse
 from pathlib import Path
 
+from tesla_livecam.clip30 import ORPHAN_TEMP_FILE_RE, detect_default_gateway_ip
 from tesla_livecam.config import AppConfig
 from tesla_livecam.models import DoctorCheck
 from tesla_livecam.queue import JobQueue
+
+_MIN_FREE_FAIL_BYTES = 64 * 1024 * 1024    # 64 MiB hard floor
+_MIN_FREE_WARN_BYTES = 512 * 1024 * 1024   # 512 MiB soft warning
 
 
 def _resolve_executable(bin_spec: str) -> str | None:
@@ -26,13 +31,20 @@ def _resolve_executable(bin_spec: str) -> str | None:
     return shutil.which(spec)
 
 
-def _check_binary_version(name: str, bin_spec: str, flag: str, hint: str) -> DoctorCheck:
+def _check_binary_version(
+    name: str,
+    bin_spec: str,
+    flag: str,
+    hint: str,
+    *,
+    required: bool = True,
+) -> DoctorCheck:
     resolved = _resolve_executable(bin_spec)
     if not resolved:
         return DoctorCheck(
             name=name,
-            status="fail",
-            required=True,
+            status="fail" if required else "warn",
+            required=required,
             detail=f"Executable {bin_spec!r} not found",
             hint=hint,
         )
@@ -47,8 +59,8 @@ def _check_binary_version(name: str, bin_spec: str, flag: str, hint: str) -> Doc
     except (subprocess.TimeoutExpired, OSError) as exc:
         return DoctorCheck(
             name=name,
-            status="fail",
-            required=True,
+            status="fail" if required else "warn",
+            required=required,
             detail=f"Failed running {resolved} {flag}: {exc}",
             hint=hint,
         )
@@ -56,8 +68,8 @@ def _check_binary_version(name: str, bin_spec: str, flag: str, hint: str) -> Doc
     if proc.returncode != 0:
         return DoctorCheck(
             name=name,
-            status="fail",
-            required=True,
+            status="fail" if required else "warn",
+            required=required,
             detail=f"{resolved} {flag} exited with code {proc.returncode}",
             hint=hint,
         )
@@ -66,8 +78,151 @@ def _check_binary_version(name: str, bin_spec: str, flag: str, hint: str) -> Doc
     return DoctorCheck(
         name=name,
         status="ok",
-        required=True,
+        required=required,
         detail=f"{resolved} ({first_line.strip()})",
+    )
+
+
+def _count_orphan_temps(roots: list[Path], max_depth: int = 2) -> list[Path]:
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for root in roots:
+        if not root.is_dir():
+            continue
+        try:
+            resolved = root.resolve()
+        except OSError:
+            resolved = root
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+
+        def _scan(cur: Path, depth: int) -> None:
+            try:
+                entries = list(cur.iterdir())
+            except OSError:
+                return
+            for entry in entries:
+                name = entry.name
+                if name.startswith(".syncthing."):
+                    continue
+                if entry.is_file() and ORPHAN_TEMP_FILE_RE.fullmatch(name):
+                    found.append(entry)
+                elif entry.is_dir() and not entry.is_symlink() and depth < max_depth:
+                    _scan(entry, depth + 1)
+
+        _scan(root, 0)
+    return found
+
+
+def _check_disk_space(paths: list[tuple[str, Path]]) -> DoctorCheck:
+    details: list[str] = []
+    worst = "ok"
+    for label, p in paths:
+        probe_dir = p if p.exists() else p.parent
+        if not probe_dir.exists():
+            continue
+        try:
+            usage = shutil.disk_usage(probe_dir)
+        except OSError as exc:
+            details.append(f"{label}=unreadable({exc})")
+            if worst == "ok":
+                worst = "warn"
+            continue
+        free_mb = usage.free / (1024 * 1024)
+        details.append(f"{label}={free_mb:.0f}MiB free")
+        if usage.free < _MIN_FREE_FAIL_BYTES:
+            worst = "fail"
+        elif usage.free < _MIN_FREE_WARN_BYTES and worst == "ok":
+            worst = "warn"
+
+    hint = None
+    if worst == "fail":
+        hint = "Free up disk space (<64 MiB available) before recording or slicing 6-camera clips."
+    elif worst == "warn":
+        hint = "Low disk headroom (<512 MiB free); prune old clips or confirm sync transfer."
+    return DoctorCheck(
+        name="disk_space",
+        status=worst,
+        required=True,
+        detail=", ".join(details) if details else "No existing target directories to measure",
+        hint=hint,
+    )
+
+
+def _check_usb_source(usb_raw: str, *, required: bool = False) -> DoctorCheck:
+    cleaned = (usb_raw or "").strip()
+    if not cleaned:
+        return DoctorCheck(
+            name="usb_source",
+            status="warn" if required else "ok",
+            required=False,
+            detail="No [clip30].usb_root configured (pass --usb-root <dir> to inspect TeslaCam mount)",
+            hint="Set [clip30].usb_root (e.g. /mnt/teslacam on Radxa Cubie A7) for glovebox clip30 extraction.",
+        )
+    root = Path(cleaned).expanduser()
+    if not root.is_dir():
+        return DoctorCheck(
+            name="usb_source",
+            status="fail" if required else "warn",
+            required=required,
+            detail=f"Tesla USB root not mounted or missing (read-only check): {root}",
+            hint="Mount the glovebox TeslaCam filesystem (e.g. lubaxe/glovebox on Radxa Cubie A7) or pass --usb-root.",
+        )
+    teslacam_root = root / "TeslaCam" if (root / "TeslaCam").is_dir() else root
+    subdirs = [d for d in ("SavedClips", "SentryClips", "RecentClips") if (teslacam_root / d).is_dir()]
+    if subdirs:
+        return DoctorCheck(
+            name="usb_source",
+            status="ok",
+            required=required,
+            detail=f"Read-only TeslaCam USB mount ready at {root} (folders: {', '.join(subdirs)})",
+        )
+    has_mp4 = False
+    try:
+        has_mp4 = any(e.is_file() and e.name.lower().endswith(".mp4") for e in root.iterdir())
+    except OSError:
+        pass
+    if has_mp4:
+        return DoctorCheck(
+            name="usb_source",
+            status="ok",
+            required=required,
+            detail=f"Direct Tesla clip folder ready at {root}",
+        )
+    return DoctorCheck(
+        name="usb_source",
+        status="warn",
+        required=False,
+        detail=f"Directory {root} exists but contains no TeslaCam/ subfolders or .mp4 segments yet",
+        hint="Verify the vehicle has initialized TeslaCam/ (SavedClips, SentryClips, or RecentClips).",
+    )
+
+
+def _check_sbc_readiness(config: AppConfig, *, sbc_mode: bool) -> DoctorCheck:
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    gw_ip = detect_default_gateway_ip(preferred_iface=config.clip30.gateway_iface)
+    out_dir = Path(config.clip30.out_dir).expanduser()
+    out_note = f"out_dir={out_dir}"
+    if sbc_mode:
+        err = _check_writable_dir(out_dir)
+        if err is not None:
+            return DoctorCheck(
+                name="sbc_readiness",
+                status="fail",
+                required=True,
+                detail=f"Radxa Cubie A7 / SBC outbox {out_dir} is not writable: {err}",
+                hint="Ensure clip30.out_dir exists and is writable by the tesla-clip30-watch service user.",
+            )
+    gw_note = f"hotspot_gateway={gw_ip}" if gw_ip else "hotspot_gateway=none"
+    return DoctorCheck(
+        name="sbc_readiness",
+        status="ok",
+        required=sbc_mode,
+        detail=(
+            f"Radxa Cubie A7 / SBC zero-ffmpeg stdlib mode ready "
+            f"(Python {py_ver}, pure-Python mp4_slice/SEI active, no GPIO headers required, {out_note}, {gw_note})"
+        ),
     )
 
 
@@ -339,8 +494,13 @@ def _check_storage_backend(config: AppConfig) -> DoctorCheck:
     )
 
 
-def run_doctor(config: AppConfig) -> list[DoctorCheck]:
-    """Run environment, media toolchain, queue, capture, and storage checks."""
+def run_doctor(
+    config: AppConfig,
+    *,
+    sbc_mode: bool = False,
+    usb_root_override: str | None = None,
+) -> list[DoctorCheck]:
+    """Run environment, media toolchain, SBC/USB pre-flight, disk, queue, capture, and storage checks."""
     checks: list[DoctorCheck] = []
 
     if config.config_file_exists and config.config_file_path is not None:
@@ -368,7 +528,8 @@ def run_doctor(config: AppConfig) -> list[DoctorCheck]:
             name="ffmpeg",
             bin_spec=config.capture.ffmpeg_bin,
             flag="-version",
-            hint="Install ffmpeg and ensure it is on PATH or configured in capture.ffmpeg_bin.",
+            hint="Install ffmpeg for workstation live-cam capture (optional in --sbc zero-ffmpeg clip30 mode).",
+            required=not sbc_mode,
         )
     )
     checks.append(
@@ -376,11 +537,21 @@ def run_doctor(config: AppConfig) -> list[DoctorCheck]:
             name="ffprobe",
             bin_spec=config.capture.ffprobe_bin,
             flag="-version",
-            hint="Install ffprobe (part of ffmpeg) and ensure it is on PATH or configured in capture.ffprobe_bin.",
+            hint="Install ffprobe (part of ffmpeg) for workstation capture (optional in --sbc zero-ffmpeg clip30 mode).",
+            required=not sbc_mode,
         )
     )
 
-    checks.append(_check_capture_adapter(config))
+    cap_check = _check_capture_adapter(config)
+    if sbc_mode:
+        cap_check = DoctorCheck(
+            name=cap_check.name,
+            status=cap_check.status if cap_check.status != "fail" else "warn",
+            required=False,
+            detail=cap_check.detail,
+            hint=cap_check.hint,
+        )
+    checks.append(cap_check)
 
     recordings_dir = Path(config.general.recordings_dir).expanduser()
     state_dir = Path(config.general.state_dir).expanduser()
@@ -419,7 +590,52 @@ def run_doctor(config: AppConfig) -> list[DoctorCheck]:
                 )
             )
 
-    checks.append(_check_storage_backend(config))
+    outbox_dir = Path(config.clip30.out_dir).expanduser()
+    disk_targets: list[tuple[str, Path]] = [
+        ("recordings_dir", recordings_dir),
+        ("state_dir", state_dir),
+    ]
+    if sbc_mode or outbox_dir.exists():
+        disk_targets.append(("clip30_out_dir", outbox_dir))
+    checks.append(_check_disk_space(disk_targets))
+
+    checks.append(_check_sbc_readiness(config, sbc_mode=sbc_mode))
+
+    usb_target = usb_root_override if usb_root_override is not None else config.clip30.usb_root
+    usb_required = (usb_root_override is not None) or (sbc_mode and bool((usb_target or "").strip()))
+    checks.append(_check_usb_source(usb_target, required=usb_required))
+
+    orphans = _count_orphan_temps([recordings_dir, state_dir, outbox_dir])
+    if orphans:
+        checks.append(
+            DoctorCheck(
+                name="orphan_temps",
+                status="warn",
+                required=False,
+                detail=f"Found {len(orphans)} orphaned temp file(s) from prior interrupted write(s) (e.g. {orphans[0].name})",
+                hint="Run 'tesla-livecam clip30 --once' or 'tesla-livecam retry' to prune power-loss temp files safely.",
+            )
+        )
+    else:
+        checks.append(
+            DoctorCheck(
+                name="orphan_temps",
+                status="ok",
+                required=False,
+                detail="No orphaned power-loss .part/.tmp files detected",
+            )
+        )
+
+    storage_check = _check_storage_backend(config)
+    if sbc_mode:
+        storage_check = DoctorCheck(
+            name=storage_check.name,
+            status=storage_check.status if storage_check.status != "fail" else "warn",
+            required=False,
+            detail=storage_check.detail,
+            hint=storage_check.hint,
+        )
+    checks.append(storage_check)
 
     notify_bin = shutil.which("notify-send")
     if notify_bin:

@@ -1518,6 +1518,185 @@ ws.close();
             pipeline.close()
             srv_thread.join(timeout=5)
 
+    def test_v040_corrupt_mp4_anti_oom_sei_resilience_and_power_loss_recovery(self) -> None:
+        import struct
+        from tesla_livecam.clip30 import _load_ledger, _save_ledger, cleanup_stale_part_files
+        from tesla_livecam.mp4_slice import _make_box, extract_sei_telemetry, parse_mp4_segment
+
+        # 1) Corrupt MP4 with giant stsz sample_count (0x7FFFFFFF) must raise MP4FormatError immediately (no OOM)
+        ftyp = _make_box(b"ftyp", b"isom\x00\x00\x02\x00isommp41")
+        mvhd = _make_box(b"mvhd", b"\x00" * 4 + struct.pack(">IIII", 0, 0, 1000, 1000) + b"\x00" * 80)
+        tkhd = _make_box(b"tkhd", b"\x00" * 4 + struct.pack(">IIIIII", 0, 0, 1, 0, 1000, 0) + b"\x00" * 56)
+        mdhd = _make_box(b"mdhd", b"\x00" * 4 + struct.pack(">IIII", 0, 0, 1000, 1000) + b"\x00" * 4)
+        hdlr = _make_box(b"hdlr", b"\x00" * 8 + b"vide" + b"\x00" * 16)
+        vmhd = _make_box(b"vmhd", b"\x00\x00\x00\x01" + b"\x00" * 8)
+        dinf = _make_box(b"dinf", _make_box(b"dref", b"\x00\x00\x00\x00\x00\x00\x00\x01" + _make_box(b"url ", b"\x00\x00\x00\x01")))
+        avc1_entry = _make_box(b"avc1", b"\x00" * 24 + struct.pack(">HH", 640, 480) + b"\x00" * 50)
+        stsd = _make_box(b"stsd", struct.pack(">II", 0, 1) + avc1_entry)
+        stts = _make_box(b"stts", struct.pack(">IIII", 0, 1, 0x7FFFFFFF, 33))
+        stsc = _make_box(b"stsc", struct.pack(">IIIII", 0, 1, 1, 1, 1))
+        stsz_bomb = _make_box(b"stsz", struct.pack(">III", 0, 16, 0x7FFFFFFF))
+        stco = _make_box(b"stco", struct.pack(">III", 0, 1, 1024))
+        stbl = _make_box(b"stbl", stsd + stts + stsc + stsz_bomb + stco)
+        minf = _make_box(b"minf", vmhd + dinf + stbl)
+        mdia = _make_box(b"mdia", mdhd + hdlr + minf)
+        trak = _make_box(b"trak", tkhd + mdia)
+        moov = _make_box(b"moov", mvhd + trak)
+        mdat = _make_box(b"mdat", b"\x00" * 64)
+        bomb_mp4 = self.tmp_dir / "stsz_bomb.mp4"
+        bomb_mp4.write_bytes(ftyp + moov + mdat)
+        with self.assertRaises(MP4FormatError):
+            parse_mp4_segment(bomb_mp4)
+
+        # 1b) Corrupt MP4 with stsc samples_per_chunk == 0 and huge stco chunk_count must raise MP4FormatError
+        stsz_1 = _make_box(b"stsz", struct.pack(">IIII", 0, 0, 1, 16))
+        stsc_zero = _make_box(b"stsc", struct.pack(">IIIII", 0, 1, 1, 0, 1))
+        stbl_zero = _make_box(b"stbl", stsd + stts + stsc_zero + stsz_1 + stco)
+        mp4_zero = self.tmp_dir / "stsc_zero.mp4"
+        mp4_zero.write_bytes(
+            ftyp
+            + _make_box(b"moov", mvhd + _make_box(b"trak", tkhd + _make_box(b"mdia", mdhd + hdlr + _make_box(b"minf", vmhd + dinf + stbl_zero))))
+            + mdat
+        )
+        with self.assertRaises(MP4FormatError):
+            parse_mp4_segment(mp4_zero)
+
+        stco_huge = _make_box(b"stco", struct.pack(">II", 0, 3_000_000))
+        stbl_huge_co = _make_box(b"stbl", stsd + stts + stsc + stsz_1 + stco_huge)
+        mp4_huge_co = self.tmp_dir / "stco_huge.mp4"
+        mp4_huge_co.write_bytes(
+            ftyp
+            + _make_box(b"moov", mvhd + _make_box(b"trak", tkhd + _make_box(b"mdia", mdhd + hdlr + _make_box(b"minf", vmhd + dinf + stbl_huge_co))))
+            + mdat
+        )
+        with self.assertRaises(MP4FormatError):
+            parse_mp4_segment(mp4_huge_co)
+
+        # 1c) Bogus calendar stamp filenames (e.g. 2026-99-99_99-99-99-front.mp4) must be skipped cleanly
+        from tesla_livecam.clip30 import _collect_segments_in_dir
+
+        bogus_dir = self.tmp_dir / "bogus_stamps"
+        bogus_dir.mkdir(parents=True, exist_ok=True)
+        (bogus_dir / "2026-99-99_99-99-99-front.mp4").write_bytes(b"bogus")
+        (bogus_dir / "2026-12-30_10-00-00-front.mp4").write_bytes(b"valid_stamp")
+        collected = _collect_segments_in_dir(bogus_dir)
+        self.assertNotIn("2026-99-99_99-99-99", collected)
+        self.assertIn("2026-12-30_10-00-00", collected)
+
+        # 2) Corrupt SEI frame (overflow accel=1e200, invalid lat=999, negative speed=-20) alongside healthy SEI frame
+        def _varint(v: int) -> bytes:
+            out = bytearray()
+            while True:
+                b = v & 0x7F
+                v >>= 7
+                if v:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    break
+            return bytes(out)
+
+        def _make_sei_nal(pb: bytes) -> bytes:
+            payload = b"\x42\x42\x42\x69" + pb
+            hdr = bytes([0x06, 5]) + (b"\xff" * (len(payload) // 255)) + bytes([len(payload) % 255])
+            return hdr + payload + b"\x80"
+
+        # Corrupt frame: negative speed (-20), lat=999, accel_x=1e200 (would overflow ax*ax without math.hypot + cap)
+        bad_pb = (
+            _varint((4 << 3) | 5) + struct.pack("<f", -20.0)
+            + _varint((11 << 3) | 1) + struct.pack("<d", 999.0)
+            + _varint((12 << 3) | 1) + struct.pack("<d", -999.0)
+            + _varint((14 << 3) | 1) + struct.pack("<d", 1e200)
+        )
+        # Healthy frame: gear=1 (DRIVE), speed=25.0 m/s, lat=37.3947, lon=-122.1503, accel_x=1.5
+        good_pb = (
+            _varint((1 << 3) | 0) + _varint(1)
+            + _varint((2 << 3) | 0) + _varint(1)
+            + _varint((4 << 3) | 5) + struct.pack("<f", 25.0)
+            + _varint((11 << 3) | 1) + struct.pack("<d", 37.3947)
+            + _varint((12 << 3) | 1) + struct.pack("<d", -122.1503)
+            + _varint((14 << 3) | 1) + struct.pack("<d", 1.5)
+        )
+        nal_bad_sei = _make_sei_nal(bad_pb)
+        nal_corrupt_sei = b"\x06\x05\x05\x42\x42\x42\x69\xff"  # truncated varint
+        nal_good_sei = _make_sei_nal(good_pb)
+        sample1 = struct.pack(">I", len(nal_bad_sei)) + nal_bad_sei + struct.pack(">I", len(nal_corrupt_sei)) + nal_corrupt_sei
+        sample2 = struct.pack(">I", 0x00FFFFFF) + b"\x00\x01\x02"  # truncated NAL length
+        sample3 = struct.pack(">I", len(nal_good_sei)) + nal_good_sei
+
+        # Build a valid 3-sample MP4 carrying all 3 samples
+        samples_blob = sample1 + sample2 + sample3
+        stts_ok = _make_box(b"stts", struct.pack(">IIII", 0, 1, 3, 33))
+        stsc_ok = _make_box(b"stsc", struct.pack(">IIIII", 0, 1, 1, 3, 1))
+        stsz_ok = _make_box(b"stsz", struct.pack(">IIIIII", 0, 0, 3, len(sample1), len(sample2), len(sample3)))
+        mdat_sei = _make_box(b"mdat", samples_blob)
+        stco_off = len(ftyp) + 8  # will patch exact offset after building moov
+        stco_placeholder = _make_box(b"stco", struct.pack(">III", 0, 1, 0))
+        stbl_sei = _make_box(b"stbl", stsd + stts_ok + stsc_ok + stsz_ok + stco_placeholder)
+        moov_sei_0 = _make_box(b"moov", mvhd + _make_box(b"trak", tkhd + _make_box(b"mdia", mdhd + hdlr + _make_box(b"minf", vmhd + dinf + stbl_sei))))
+        real_mdat_data_off = len(ftyp) + len(moov_sei_0) + 8
+        stco_real = _make_box(b"stco", struct.pack(">III", 0, 1, real_mdat_data_off))
+        stbl_sei = _make_box(b"stbl", stsd + stts_ok + stsc_ok + stsz_ok + stco_real)
+        moov_sei = _make_box(b"moov", mvhd + _make_box(b"trak", tkhd + _make_box(b"mdia", mdhd + hdlr + _make_box(b"minf", vmhd + dinf + stbl_sei))))
+        sei_mp4 = self.tmp_dir / "mixed_sei.mp4"
+        sei_mp4.write_bytes(ftyp + moov_sei + mdat_sei)
+
+        sei_summary = extract_sei_telemetry(sei_mp4)
+        self.assertTrue(sei_summary.has_sei)
+        self.assertGreaterEqual(sei_summary.corrupt_sei_frames, 2)
+        self.assertEqual(sei_summary.gear_states, ["DRIVE"])
+        self.assertAlmostEqual(sei_summary.max_speed_mps or 0.0, 25.0, places=2)
+        self.assertAlmostEqual(sei_summary.first_lat or 0.0, 37.3947, places=4)
+        self.assertAlmostEqual(sei_summary.peak_accel_mps2 or 0.0, 1.5, places=2)
+
+        # 3) Orphaned power-loss temp cleanup prunes .part/.remux/.ingest temps while preserving Syncthing & final MP4s
+        orphan_dir = self.tmp_dir / "orphan_test"
+        ev_sub = orphan_dir / "2026-12-30_10-00-00"
+        ev_sub.mkdir(parents=True, exist_ok=True)
+        orphan1 = ev_sub / ".clip-front.mp4.part.4242.deadbeef.tmp"
+        orphan2 = ev_sub / ".clip-back.mp4.remux.4242.deadbeef.part.mp4"
+        orphan3 = ev_sub / ".clip-left.mp4.ingest.4242.deadbeef.part"
+        syncthing_tmp = ev_sub / ".syncthing.clip-back.mp4.tmp"
+        good_clip = ev_sub / "clip-front.mp4"
+        orphan1.write_bytes(b"half-written")
+        orphan2.write_bytes(b"half-remuxed")
+        orphan3.write_bytes(b"half-ingested")
+        syncthing_tmp.write_bytes(b"in-flight")
+        good_clip.write_bytes(b"valid")
+        pruned = cleanup_stale_part_files(orphan_dir)
+        self.assertEqual(pruned, 3)
+        self.assertFalse(orphan1.exists())
+        self.assertFalse(orphan2.exists())
+        self.assertFalse(orphan3.exists())
+        self.assertTrue(syncthing_tmp.is_file())
+        self.assertTrue(good_clip.is_file())
+
+        # 4) Ledger backup recovery on power-loss JSON truncation & preserving valid .bak when primary is corrupt
+        ledger_p = self.tmp_dir / "clip30_state.json"
+        bak_p = self.tmp_dir / "clip30_state.json.bak"
+        _save_ledger(ledger_p, {"ev_1": {"extracted": True, "pushed": True}})
+        _save_ledger(ledger_p, {"ev_1": {"extracted": True, "pushed": True}, "ev_2": {"extracted": True, "pushed": False}})
+        ledger_p.write_text("{corrupt truncated json", encoding="utf-8")
+        recovered = _load_ledger(ledger_p)
+        self.assertIn("ev_1", recovered)
+        # Next save while primary is corrupt MUST NOT overwrite valid .bak with corrupt bytes!
+        _save_ledger(ledger_p, {**recovered, "ev_3": {"extracted": True, "pushed": False}})
+        self.assertIn("ev_1", json.loads(bak_p.read_text(encoding="utf-8"))["events"])
+        self.assertIn("ev_3", _load_ledger(ledger_p))
+
+        # 5) Mandatory hardware rule: Radxa Cubie A7 ONLY (zero Radxa Cubie A7Z occurrences!)
+        for rel in (
+            "README.md",
+            "docs/SETUP.md",
+            "contrib/sbc/glovebox-post-snapshot.sh",
+            "contrib/sbc/tesla-clip30-watch.service",
+            "src/tesla_livecam/clip30.py",
+            "src/tesla_livecam/mp4_slice.py",
+            "src/tesla_livecam/doctor.py",
+        ):
+            txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotIn("A7Z", txt.upper(), f"Forbidden A7Z hardware string found in {rel}")
+
 
 if __name__ == "__main__":
     unittest.main()

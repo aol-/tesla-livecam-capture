@@ -26,6 +26,10 @@ upload_one() {
   local filename
   filename="$(basename "${file_path}")"
   is_temp_name "${filename}" && return 0
+  if [[ ! -s "${file_path}" ]]; then
+    echo "Skipping empty file: ${file_path}" >&2
+    return 0
+  fi
 
   local sha
   sha="$(sha256sum "${file_path}" | awk '{print $1}')"
@@ -42,6 +46,11 @@ upload_one() {
   fi
 
   curl -fsSL -X PUT \
+    --connect-timeout "${TESLA_UPLOAD_CONNECT_TIMEOUT:-10}" \
+    --max-time "${TESLA_UPLOAD_MAX_TIME:-180}" \
+    --retry "${TESLA_UPLOAD_RETRIES:-2}" \
+    --retry-delay 2 \
+    --retry-connrefused \
     -H "Expect:" \
     -H "Content-Type: ${ctype}" \
     -H "X-SHA256: ${sha}" \

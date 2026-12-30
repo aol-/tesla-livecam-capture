@@ -157,8 +157,68 @@ class TestCLI(unittest.TestCase):
         data = json.loads(stdout)
         self.assertTrue(data["passed"])
         names = {c["name"] for c in data["checks"]}
-        for required_name in ("config", "ffmpeg", "capture_adapter", "directories", "storage_backend"):
+        for required_name in ("config", "ffmpeg", "capture_adapter", "directories", "disk_space", "sbc_readiness", "usb_source", "orphan_temps", "storage_backend"):
             self.assertIn(required_name, names)
+
+    def test_cli_doctor_sbc_mode_radxa_cubie_a7_and_non_finite_clip30_args(self) -> None:
+        env = self._base_env()
+        # Simulate Radxa Cubie A7 glovebox SBC with NO ffmpeg/ffprobe installed
+        usb_mock = self.tmp_dir / "mock_usb"
+        (usb_mock / "TeslaCam" / "SavedClips").mkdir(parents=True, exist_ok=True)
+        outbox_mock = self.tmp_dir / "sbc_outbox"
+        outbox_mock.mkdir(parents=True, exist_ok=True)
+        orphan = outbox_mock / ".2026-12-30_00-00-00-front.mp4.part.1234.abcdef12.tmp"
+        orphan.write_bytes(b"partial")
+
+        cfg_path = self.tmp_dir / "sbc_config.toml"
+        cfg_path.write_text(
+            f'[general]\nrecordings_dir = "{self.tmp_dir / "rec"}"\nstate_dir = "{self.tmp_dir / "state"}"\n\n'
+            f'[capture]\nadapter = "fixture"\nffmpeg_bin = "/nonexistent/ffmpeg"\nffprobe_bin = "/nonexistent/ffprobe"\n\n'
+            f'[clip30]\nusb_root = "{usb_mock}"\nout_dir = "{outbox_mock}"\n\n'
+            f'[storage]\nbackend = "local_dir"\n\n[storage.local_dir]\ndest_dir = "{self.tmp_dir / "dest"}"\n',
+            encoding="utf-8",
+        )
+        rc, stdout, _ = _run_cli(
+            ["--config", str(cfg_path), "--json", "doctor", "--sbc", "--usb-root", str(usb_mock)],
+            env,
+        )
+        self.assertEqual(rc, 0, stdout)
+        data = json.loads(stdout)
+        self.assertEqual(data["mode"], "sbc")
+        self.assertTrue(data["passed"])
+        by_name = {c["name"]: c for c in data["checks"]}
+        self.assertEqual(by_name["sbc_readiness"]["status"], "ok")
+        self.assertIn("Radxa Cubie A7", by_name["sbc_readiness"]["detail"])
+        self.assertNotIn("A7Z", by_name["sbc_readiness"]["detail"])
+        self.assertFalse(by_name["ffmpeg"]["required"])
+        self.assertEqual(by_name["usb_source"]["status"], "ok")
+        self.assertEqual(by_name["orphan_temps"]["status"], "warn")
+        # Read-only usb_source check must NEVER write files into mock_usb
+        self.assertEqual(list((usb_mock / "TeslaCam" / "SavedClips").iterdir()), [])
+
+        # Explicit --usb-root pointing to a nonexistent dir must fail doctor (exit 1, passed=False) even without --sbc
+        rc_bad_usb, out_bad_usb, _ = _run_cli(
+            ["--config", str(cfg_path), "--json", "doctor", "--usb-root", str(self.tmp_dir / "no_such_usb")],
+            env,
+        )
+        self.assertEqual(rc_bad_usb, 1, out_bad_usb)
+        bad_usb_data = json.loads(out_bad_usb)
+        self.assertFalse(bad_usb_data["passed"])
+        usb_chk = {c["name"]: c for c in bad_usb_data["checks"]}["usb_source"]
+        self.assertEqual(usb_chk["status"], "fail")
+        self.assertTrue(usb_chk["required"])
+
+        # Non-finite float CLI args in clip30 must exit 2 cleanly
+        rc_nan, out_nan, _ = _run_cli(
+            ["--config", str(cfg_path), "--json", "clip30", "--usb-root", str(usb_mock), "--duration", "nan"],
+            env,
+        )
+        self.assertEqual(rc_nan, 2, out_nan)
+        rc_inf, out_inf, _ = _run_cli(
+            ["--config", str(cfg_path), "--json", "clip30", "--usb-root", str(usb_mock), "--post-pad", "inf"],
+            env,
+        )
+        self.assertEqual(rc_inf, 2, out_inf)
 
     def test_cli_capture_success_and_status_json(self) -> None:
         env = self._base_env()

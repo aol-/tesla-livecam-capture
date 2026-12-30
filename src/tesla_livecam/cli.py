@@ -6,9 +6,11 @@ import argparse
 import dataclasses
 import json
 import logging
+import math
 import os
 import shlex
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +42,7 @@ from tesla_livecam.models import (
     normalize_camera_name,
     validate_event_id,
 )
+from tesla_livecam.mp4_slice import fsync_directory
 from tesla_livecam.pipeline import LivecamPipeline
 from tesla_livecam.queue import JobQueue
 from tesla_livecam.reminders import check_and_notify_prerequisites
@@ -277,10 +280,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--host", default=None, help="Override bind host")
     p_serve.add_argument("--port", type=int, default=None, help="Override bind port (1..65535)")
 
-    subparsers.add_parser(
+    p_doctor = subparsers.add_parser(
         "doctor",
         parents=[sub_global],
-        help="Run environment, media toolchain, capture, and storage checks",
+        help="Run environment, media toolchain, Radxa Cubie A7 SBC/USB, disk, capture, and storage pre-flight checks",
+    )
+    p_doctor.add_argument(
+        "--sbc",
+        action="store_true",
+        help="Run in Radxa Cubie A7 / Linux glovebox SBC pre-flight mode (ffmpeg/ffprobe optional; validates outbox & USB readiness)",
+    )
+    p_doctor.add_argument(
+        "--usb-root",
+        default=None,
+        help="Optional TeslaCam USB mount or event directory to inspect read-only",
     )
 
     return parser
@@ -323,16 +336,16 @@ def _validate_cli_args(args: argparse.Namespace) -> None:
         if args.camera is not None:
             normalize_camera_name(args.camera)
     elif cmd == "clip30":
-        if args.duration is not None and args.duration <= 0:
-            raise ConfigError(f"--duration must be > 0, got {args.duration}")
-        if args.post_pad is not None and args.post_pad < 0:
-            raise ConfigError(f"--post-pad must be >= 0, got {args.post_pad}")
+        if args.duration is not None and (not math.isfinite(args.duration) or args.duration <= 0):
+            raise ConfigError(f"--duration must be finite and > 0, got {args.duration}")
+        if args.post_pad is not None and (not math.isfinite(args.post_pad) or args.post_pad < 0):
+            raise ConfigError(f"--post-pad must be finite and >= 0, got {args.post_pad}")
         if args.settle_ms is not None and args.settle_ms < 0:
             raise ConfigError(f"--settle-ms must be >= 0, got {args.settle_ms}")
         if args.gateway_port is not None and not (0 <= args.gateway_port <= 65535):
             raise ConfigError(f"--gateway-port must be between 0 and 65535, got {args.gateway_port}")
-        if args.poll_interval is not None and args.poll_interval <= 0:
-            raise ConfigError(f"--poll-interval must be > 0, got {args.poll_interval}")
+        if args.poll_interval is not None and (not math.isfinite(args.poll_interval) or args.poll_interval <= 0):
+            raise ConfigError(f"--poll-interval must be finite and > 0, got {args.poll_interval}")
         _parse_cameras_csv(args.cameras)
         _parse_push_command(args.push_command)
     elif cmd == "ingest":
@@ -386,7 +399,16 @@ def _handle_init(args: argparse.Namespace) -> int:
 
     if not existed or args.force:
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        target_path.write_text(render_default_config(), encoding="utf-8")
+        tmp_cfg = target_path.with_name(f".{target_path.name}.part.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            with tmp_cfg.open("w", encoding="utf-8") as fh:
+                fh.write(render_default_config())
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_cfg, target_path)
+            fsync_directory(target_path.parent)
+        finally:
+            tmp_cfg.unlink(missing_ok=True)
         created = True
 
     config = load_config(target_path)
@@ -715,12 +737,16 @@ def _handle_doctor(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     _configure_logging(config, args.json)
 
-    checks = run_doctor(config)
+    sbc_mode = bool(getattr(args, "sbc", False))
+    usb_override = getattr(args, "usb_root", None)
+    checks = run_doctor(config, sbc_mode=sbc_mode, usb_root_override=usb_override)
     passed = doctor_passed(checks)
 
     if args.json:
         _emit_json(
             {
+                "version": __version__,
+                "mode": "sbc" if sbc_mode else "workstation",
                 "passed": passed,
                 "checks": [dataclasses.asdict(c) for c in checks],
             }

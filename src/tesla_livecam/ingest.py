@@ -53,6 +53,7 @@ from tesla_livecam.models import (
 from tesla_livecam.mp4_slice import (
     extract_mp4_udta_tags,
     extract_sei_telemetry,
+    fsync_directory,
     is_faststart_mp4,
     is_mp4_ready,
     parse_mp4_segment,
@@ -181,6 +182,7 @@ def _mirror_metadata_to_local_dir(
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp, dest_dir / src_path.name)
+            fsync_directory(dest_dir)
         except OSError as exc:
             logger.warning("Best-effort mirror of %s to %s failed: %s", src_path.name, dest_dir, exc)
         finally:
@@ -325,6 +327,7 @@ def ingest_event_stream(
                     part_path.unlink(missing_ok=True)
                 else:
                     os.replace(part_path, final_path)
+                    fsync_directory(final_path.parent)
                 _mirror_metadata_to_local_dir(
                     pipeline.config,
                     clean_event_id,
@@ -373,6 +376,7 @@ def ingest_event_stream(
                     # May be a multi-track faststart MP4; probe_media_or_stdlib below will verify it.
                     pass
                 os.replace(part_path, final_path)
+                fsync_directory(final_path.parent)
                 faststart_preserved = True
             else:
                 # Trailing-moov MP4: use lossless pure-Python faststart relocator for single-track video

@@ -20,6 +20,7 @@ from tesla_livecam.config import AppConfig
 from tesla_livecam.errors import ConfigError, UploadError
 from tesla_livecam.media import compute_sha256
 from tesla_livecam.models import JobRecord, UploadResult, utc_now_iso, validate_event_id
+from tesla_livecam.mp4_slice import fsync_directory
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +100,7 @@ def _atomic_copy_verified(
             )
 
         os.replace(part_file, dest_file)
+        fsync_directory(dest_dir)
         return dest_file, actual_size, disk_sha256
     except UploadError:
         raise

@@ -17,7 +17,7 @@ from xml.sax.saxutils import quoteattr
 
 from tesla_livecam.errors import AdapterUnavailableError, CaptureError, ConfigError, MediaValidationError
 from tesla_livecam.models import JobRecord, MediaInfo
-from tesla_livecam.mp4_slice import parse_mp4_segment
+from tesla_livecam.mp4_slice import fsync_directory, parse_mp4_segment
 
 VEHICLE_SLUG_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _FCPXML_AUDIO_RATE_MAP: dict[int, str] = {
@@ -352,7 +352,10 @@ def normalize_to_faststart(
             raise CaptureError(f"ffmpeg faststart normalization failed: {detail}")
         if not remux_part.is_file() or remux_part.stat().st_size <= 0:
             raise MediaValidationError(f"ffmpeg produced empty normalized file: {remux_part}")
+        with remux_part.open("rb") as sync_fh:
+            os.fsync(sync_fh.fileno())
         os.replace(remux_part, dst)
+        fsync_directory(dst.parent)
     except subprocess.TimeoutExpired as exc:
         raise CaptureError(f"ffmpeg faststart normalization timed out after {timeout_seconds}s") from exc
     except OSError as exc:
@@ -609,6 +612,7 @@ def write_fcpxml(fcpxml_path: Path, content: str) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_path, target)
+        fsync_directory(target.parent)
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -627,6 +631,7 @@ def write_sidecar(sidecar_path: Path, payload: dict[str, Any]) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_path, target)
+        fsync_directory(target.parent)
     finally:
         tmp_path.unlink(missing_ok=True)
 
